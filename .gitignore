@@ -4,6 +4,7 @@ __pycache__/
 
 # Run outputs (results/<timestamp>_.../) and tool logs
 results/
+testbench/
 *.log
 
 # Virtual environments

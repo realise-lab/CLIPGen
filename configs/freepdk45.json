@@ -4,7 +4,8 @@
     "lib_corner": "nom",
     "model_include_format": "hspice_ptm",
     "vdd": 1.1,
-    "temp": 25
+    "temp": 25,
+    "tech_lef_path": "/Path/to/FreePDK45/osu_soc/lib/files/gscl45nm.lef"
   },
   "transistor": {
     "nmos_name": "nmos_vtg",

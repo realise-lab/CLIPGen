@@ -202,8 +202,11 @@ _BUMP_PAD_RULES = {
     },
 }
 
-# Legal bump-map tokens
-_VALID_TOKENS = {"tx", "rx", "vdd", "vss", "other", "-", "."}
+# Bump-map tokens.  tx/rx/vdd/vss are category tokens; -/. are empty.  Any
+# other non-empty token is an auxiliary (sideband / clock) bump: it is
+# normalised to "other" in the grid, and its original string (case preserved) is
+# kept in BumpMap.labels for faithful UCIe pin naming in the LEF.
+_CATEGORY_TOKENS = {"tx", "rx", "vdd", "vss"}
 _EMPTY_TOKENS = {"-", "."}
 
 
@@ -213,7 +216,7 @@ _EMPTY_TOKENS = {"-", "."}
 
 @dataclass
 class BumpMap:
-    grid:        List[List[str]]   # grid[row][col]
+    grid:        List[List[str]]   # grid[row][col], normalised tokens
     rows:        int
     cols:        int
     n_tx:        int
@@ -225,6 +228,8 @@ class BumpMap:
     source_path: str
     split_col:   int = 0           # column boundary: cols 0..split_col-1 = TX half,
                                    #                  cols split_col..cols-1 = RX half
+    # Original label (case preserved) for every 'other' (aux) cell; "" elsewhere.
+    labels:      List[List[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -290,6 +295,13 @@ class AreaResult:
     bump_map_enabled:  bool
     bump_map:          Optional[BumpMap]
     warnings:          List[str] = field(default_factory=list)
+    # Staggered-grid geometry actually used (for gen_lef pad placement).
+    edge_keepout_um:      float = 0.0
+    row_h_um:             float = 0.0
+    # Whole-grid (unified link_ip) block dimensions.
+    link_block_width_um:  float = 0.0
+    link_block_height_um: float = 0.0
+    link_block_area_um2:  float = 0.0
 
     def report(self) -> str:
         """
@@ -394,17 +406,17 @@ class AreaResult:
             lines.append(f"    bumps     : {bm.n_tx} tx  {bm.n_rx} rx"
                          f"  |  {bm.n_vdd} vdd  {bm.n_vss} vss  {bm.n_other} other"
                          f"  ({bm.n_empty} empty)")
-            lines.append(f"    txip size : {self.tx.block_width_um:.2f} um (W)"
+            lines.append(f"    geometry  : staggered (hex)  dx={self.tx.per_lane.bump_pitch_um/2:.1f}"
+                         f"  dy={self.row_h_um:.2f}  keepout x={self.edge_keepout_um:.2f} um")
+            lines.append(f"    link_ip   : {self.link_block_width_um:.2f} um (W)"
+                         f"  x  {self.link_block_height_um:.2f} um (H)"
+                         f"  =  {self.link_block_area_um2:.2f} um^2   [unified]")
+            lines.append(f"    txip half : {self.tx.block_width_um:.2f} um (W)"
                          f"  x  {self.tx.block_height_um:.2f} um (H)"
-                         f"  =  {self.tx.block_area_um2:.2f} um^2")
-            lines.append(f"    rxip size : {self.rx.block_width_um:.2f} um (W)"
+                         f"  =  {self.tx.block_area_um2:.2f} um^2   [separated]")
+            lines.append(f"    rxip half : {self.rx.block_width_um:.2f} um (W)"
                          f"  x  {self.rx.block_height_um:.2f} um (H)"
-                         f"  =  {self.rx.block_area_um2:.2f} um^2")
-            total_w = self.tx.block_width_um + self.rx.block_width_um
-            total_a = self.tx.block_area_um2 + self.rx.block_area_um2
-            lines.append(f"    total IP  : {total_w:.2f} um (W)"
-                         f"  x  {self.tx.block_height_um:.2f} um (H)"
-                         f"  =  {total_a:.2f} um^2")
+                         f"  =  {self.rx.block_area_um2:.2f} um^2   [separated]")
         else:
             lines.append("  [IP block — linear layout (no bump map, single row per IP)]")
             lines.append(f"    TX : {self.tx.lane_count} lanes"
@@ -434,7 +446,11 @@ def _get_area_hidden(cfg) -> Dict[str, float]:
     Resolution order (later wins):
       1. _AREA_DEFAULTS            — 65nm-class reference values
       2. _AREA_DEFAULTS_BY_NODE    — node-specific overrides (keyed by cfg.process.node)
-      3. cfg.area_hidden           — per-config explicit overrides (user-tunable)
+      3. tech LEF (cfg.process.tech_lef_path) — metal_track_um / metal_spacing_um
+         read straight from the PDK's routing rules (keeps area in sync with the
+         same source gen_lef.py uses).  Other rules (nwell/pwell gap, densities)
+         are NOT in the LEF and stay on the node defaults.
+      4. cfg.area_hidden           — per-config explicit overrides (user-tunable)
     """
     out = dict(_AREA_DEFAULTS)
 
@@ -445,6 +461,23 @@ def _get_area_hidden(cfg) -> Dict[str, float]:
         node = str(getattr(proc, "node", "") or "").lower().strip()
     node_overrides = _AREA_DEFAULTS_BY_NODE.get(node, {})
     out.update(node_overrides)
+
+    # Apply metal width/spacing straight from the tech LEF when available.
+    # gen_lef.py owns the reader (it already imports this module, so importing it
+    # lazily here avoids a circular top-level import).
+    tech_lef_path = getattr(proc, "tech_lef_path", None) if proc is not None else None
+    if tech_lef_path:
+        try:
+            import gen_lef
+            _, _, layers = gen_lef._read_tech_lef(tech_lef_path)
+            sig = layers[0]  # lowest routing layer == signal-routing track
+            if sig.get("width") is not None:
+                out["metal_track_um"] = float(sig["width"])
+            if sig.get("spacing") is not None:
+                out["metal_spacing_um"] = float(sig["spacing"])
+        except Exception as e:
+            print(f"[area] WARNING: could not read tech LEF '{tech_lef_path}' "
+                  f"({e}); using node metal defaults")
 
     # Apply explicit cfg.area_hidden overrides
     ah = getattr(cfg, "area_hidden", None)
@@ -554,6 +587,61 @@ def _active_overhead_um(bump_pitch_um: float) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Staggered (hex) bump-array geometry — shared with gen_lef.py
+# ---------------------------------------------------------------------------
+# The UCIe bump maps are a staggered array drawn on a token grid where occupied
+# bumps alternate columns row-to-row (checkerboard).  Physically the token
+# column pitch is P/2 and the row pitch is P·√3/2, so the nearest-neighbour
+# (diagonal) distance is exactly the bump pitch P.
+
+def hex_dx(bump_pitch_um: float) -> float:
+    """Token-column pitch of a staggered bump array = P/2."""
+    return bump_pitch_um / 2.0
+
+
+def hex_dy(bump_pitch_um: float) -> float:
+    """Token-row pitch of a staggered bump array = P·√3/2."""
+    return bump_pitch_um * math.sqrt(3.0) / 2.0
+
+
+def default_edge_keepout_um(bump_pitch_um: float, bump_diam_um: float) -> float:
+    """Default block edge keep-out = half the bump-to-bump gap, (P − D)/2."""
+    return max(0.0, (bump_pitch_um - bump_diam_um) / 2.0)
+
+
+def hex_block_dims(n_cols: int, n_rows: int, bump_pitch_um: float,
+                   bump_diam_um: float, edge_keepout_um: float,
+                   row_h_um: Optional[float] = None) -> Tuple[float, float]:
+    """
+    (W, H) of a staggered bump block, in um:
+        W = (n_cols-1)·(P/2)     + D + 2x
+        H = (n_rows-1)·row_h     + D + 2x       (row_h defaults to P·√3/2)
+    """
+    dx = hex_dx(bump_pitch_um)
+    dy = row_h_um if row_h_um is not None else hex_dy(bump_pitch_um)
+    x  = edge_keepout_um
+    w  = max(0, n_cols - 1) * dx + bump_diam_um + 2.0 * x
+    h  = max(0, n_rows - 1) * dy + bump_diam_um + 2.0 * x
+    return w, h
+
+
+def hex_bump_center(row: int, col_local: int, bump_pitch_um: float,
+                    bump_diam_um: float, edge_keepout_um: float,
+                    block_h_um: float,
+                    row_h_um: Optional[float] = None) -> Tuple[float, float]:
+    """
+    Local (cx, cy) of a bump at grid `row` (0 = top) and `col_local`
+    (0 = macro's left column), in LEF coords (y=0 at the bottom edge).
+    """
+    dx = hex_dx(bump_pitch_um)
+    dy = row_h_um if row_h_um is not None else hex_dy(bump_pitch_um)
+    x  = edge_keepout_um
+    cx = x + bump_diam_um / 2.0 + col_local * dx
+    cy = block_h_um - (x + bump_diam_um / 2.0 + row * dy)
+    return cx, cy
+
+
+# ---------------------------------------------------------------------------
 # Passive area helpers
 # ---------------------------------------------------------------------------
 
@@ -601,6 +689,7 @@ def load_bump_map(path: str, expected_lane_count: int) -> BumpMap:
         )
 
     grid: List[List[str]] = []
+    labels: List[List[str]] = []
     with open(path, "r") as fh:
         for line_no, raw in enumerate(fh, start=1):
             line = raw.split("#", 1)[0].strip()
@@ -608,23 +697,37 @@ def load_bump_map(path: str, expected_lane_count: int) -> BumpMap:
                 continue
             # Normalise separators: treat commas as whitespace
             line = line.replace(",", " ")
-            toks = [t.strip().lower() for t in line.split() if t.strip()]
-            for t in toks:
-                if t not in _VALID_TOKENS:
-                    raise ValueError(
-                        f"[area] bump map {path}:{line_no}: invalid token '{t}'. "
-                        f"Allowed: {sorted(_VALID_TOKENS)}"
-                    )
-            grid.append(toks)
+            row_norm: List[str] = []
+            row_lab:  List[str] = []
+            for tok in line.split():
+                tok = tok.strip()
+                if not tok:
+                    continue
+                lc = tok.lower()
+                if lc in _EMPTY_TOKENS:
+                    row_norm.append("-")
+                    row_lab.append("")
+                elif lc in _CATEGORY_TOKENS:
+                    row_norm.append(lc)
+                    row_lab.append("")
+                elif lc == "other":              # generic aux, no faithful label
+                    row_norm.append("other")
+                    row_lab.append("")
+                else:                            # named aux bump — keep its label
+                    row_norm.append("other")
+                    row_lab.append(tok)
+            grid.append(row_norm)
+            labels.append(row_lab)
 
     if not grid:
         raise ValueError(f"[area] bump map {path} contains no data rows.")
 
     # Right-pad to a rectangular grid
     cols = max(len(r) for r in grid)
-    for r in grid:
+    for r, lab in zip(grid, labels):
         while len(r) < cols:
             r.append("-")
+            lab.append("")
     rows = len(grid)
 
     n_tx = sum(r.count("tx")    for r in grid)
@@ -658,7 +761,7 @@ def load_bump_map(path: str, expected_lane_count: int) -> BumpMap:
         grid=grid, rows=rows, cols=cols,
         n_tx=n_tx, n_rx=n_rx, n_vdd=n_vdd, n_vss=n_vss,
         n_other=n_other, n_empty=n_empty, source_path=path,
-        split_col=split_col,
+        split_col=split_col, labels=labels,
     )
 
 
@@ -1004,6 +1107,9 @@ def compute(cfg,
     bump_map: Optional[BumpMap] = None
     tx_block_w = tx_block_h = tx_block_a = 0.0
     rx_block_w = rx_block_h = rx_block_a = 0.0
+    link_block_w = link_block_h = link_block_a = 0.0
+    x_keepout = 0.0
+    row_h = 0.0
 
     if bump_map_enabled:
         if not bump_map_path:
@@ -1015,27 +1121,42 @@ def compute(cfg,
 
         bump_pitch = float(lk.bump_pitch_um)
         lane_h_required = max(tx_lane.lane_height_um, rx_lane.lane_height_um)
-        row_h = max(bump_pitch, lane_h_required)
-        if lane_h_required > bump_pitch + 1e-6:
+
+        # Staggered (hex) row pitch; stretch only if a lane's circuit is taller.
+        dy = hex_dy(bump_pitch)
+        row_h = max(dy, lane_h_required)
+        if lane_h_required > dy + 1e-6:
             warnings.append(
-                f"lane height {lane_h_required:.2f} um exceeds bump pitch "
-                f"{bump_pitch:.2f} um — rows were stretched vertically in the "
-                f"block dimensions (row height = {row_h:.2f} um). "
-                f"Consider a finer bump map (more rows of power/empty pads) "
-                f"or a larger bump pitch."
+                f"lane height {lane_h_required:.2f} um exceeds staggered row "
+                f"pitch {dy:.2f} um — rows were stretched vertically "
+                f"(row height = {row_h:.2f} um). Consider a finer bump map or a "
+                f"larger bump pitch."
             )
 
-        block_h = bump_map.rows * row_h
+        # Edge keep-out: config override, else half the bump-to-bump gap.
+        lay = getattr(cfg, "layout", None)
+        x_keepout = getattr(lay, "edge_keepout_um", None) if lay is not None else None
+        if x_keepout is None:
+            x_keepout = default_edge_keepout_um(bump_pitch, bump_diam)
+        x_keepout = float(x_keepout)
 
-        # Split TX and RX into separate halves using split_col.
-        # TX half: cols 0 .. split_col-1
-        # RX half: cols split_col .. cols-1
-        sc = bump_map.split_col
-        tx_block_w = sc * bump_pitch
-        rx_block_w = (bump_map.cols - sc) * bump_pitch
-        tx_block_h = rx_block_h = block_h
+        sc   = bump_map.split_col
+        cols = bump_map.cols
+        rows = bump_map.rows
+
+        # Per-macro block dimensions on the staggered grid.
+        #   TX half: cols 0 .. split_col-1 ; RX half: cols split_col .. cols-1
+        tx_block_w, tx_block_h = hex_block_dims(
+            sc,        rows, bump_pitch, bump_diam, x_keepout, row_h)
+        rx_block_w, rx_block_h = hex_block_dims(
+            cols - sc, rows, bump_pitch, bump_diam, x_keepout, row_h)
         tx_block_a = tx_block_w * tx_block_h
         rx_block_a = rx_block_w * rx_block_h
+
+        # Whole-grid block (unified link_ip).
+        link_block_w, link_block_h = hex_block_dims(
+            cols, rows, bump_pitch, bump_diam, x_keepout, row_h)
+        link_block_a = link_block_w * link_block_h
 
     tx_ip = IpBlockArea(
         name             = "txip",
@@ -1065,6 +1186,11 @@ def compute(cfg,
         bump_map_enabled=bump_map_enabled,
         bump_map=bump_map,
         warnings=warnings,
+        edge_keepout_um      = round(x_keepout, 3),
+        row_h_um             = round(row_h, 3),
+        link_block_width_um  = round(link_block_w, 3),
+        link_block_height_um = round(link_block_h, 3),
+        link_block_area_um2  = round(link_block_a, 3),
     )
 
     if run_dir is not None:

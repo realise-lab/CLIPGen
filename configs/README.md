@@ -191,12 +191,14 @@ TX/RX co-optimisation: flat grid of `n_tx_configs × n_rx_configs` pairs. Each p
 
 Physical layout options using a bump map text file.
 
-Bump map format: tokens per cell are `tx`, `rx`, `vdd`, `vss`, `other`, `-` (empty). Whitespace or comma separated; `#` starts a comment line. The number of `tx` tokens AND `rx` tokens must each equal `link.lane_count`. `vdd`/`vss`/`other`/empty counts are free.
+Bump map format: tokens per cell are `tx`, `rx`, `vdd`, `vss`, `-` (empty), plus auxiliary (sideband/clock) bumps: `other` for a generic aux pad, or any other name (e.g. `Txckn`, `rxdatasb`) to give the pad its faithful UCIe name in the LEF. Whitespace or comma separated; `#` starts a comment line. The number of `tx` tokens AND `rx` tokens must each equal `link.lane_count`. `vdd`/`vss`/aux/empty counts are free. The grid is interpreted as a **staggered (hex) array**: column pitch `P/2`, row pitch `P·√3/2`, so diagonal neighbours sit exactly one bump pitch apart.
 
 | Field | Description |
 |---|---|
 | `bump_map_enabled` | Use a bump map for area analysis. When `false`, `scripts/area.py` reports per-lane dimensions only. |
 | `bump_map_file` | Path to the `.txt` bump map. Relative paths are resolved against the config file's directory. When enabled and the file is missing or its `tx`/`rx` counts don't match `lane_count`, the run stops with an error. |
+| `link_ip_style` | `"unified"` (default): one bidirectional `link_ip` cell — `link_ip.{scs,v,lib,lef,sdf}` with `IN_i`/`OUT_i` core pins and `TXPAD_i`/`RXPAD_i` bumps. `"separated"`: legacy two-cell collateral — `txip.*` + `rxip.*`, each covering its half of the bump grid. |
+| `edge_keepout_um` | Margin from the outermost bump edge to the macro boundary. `null` (default) → half the bump-to-bump gap, `(P − D)/2`. Block dims: `W = (cols−1)·P/2 + D + 2x`, `H = (rows−1)·P·√3/2 + D + 2x`. |
 
 ---
 

@@ -32,7 +32,9 @@
   },
   "layout": {
     "bump_map_enabled": true,
-    "bump_map_file": "bump_maps/ucie_std_x8.txt"
+    "bump_map_file": "bump_maps/ucie_std_x8.txt",
+    "link_ip_style": "unified",
+    "edge_keepout_um": null
   },
   "output": {
     "base_dir": "results",

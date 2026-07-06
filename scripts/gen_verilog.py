@@ -1,10 +1,13 @@
 """
-gen_verilog.py — behavioral Verilog generator for the TX and RX cells.
+gen_verilog.py — SDF back-annotation generator for the link IP.
 
-Writes tx.v and rx.v that structurally mirror the SPICE netlists, with the lane
-count from cfg.link.lane_count.
+Writes the delay SDF for the deliverable cell(s) so the collateral can run in a
+timing-aware (post-synthesis / system-level) simulation without first standing
+up STA.  The authoritative Verilog sim model (link_ip.v, or txip.v/rxip.v in
+separated style) comes from Liberate's write_verilog, so no behavioral mirror
+is emitted here.
 
-Usage (main.py Stage 7):
+Usage (main.py Stage 5):
     gen_verilog.generate(cfg, metrics, tx_result, rx_result, run_dir)
 """
 
@@ -17,409 +20,95 @@ import os
 
 def generate(cfg, metrics, tx_result, rx_result, run_dir: str) -> None:
     """
-    Write tx.v and rx.v into run_dir.
+    Write the SDF back-annotation into <run_dir>/link_library/.
 
-    Parameters
-    ----------
-    cfg        : Config          (from main.py)
-    metrics    : MetricsResult   (from get_metrics.py)
-    tx_result  : TxResult        (from tx.py)
-    rx_result  : RxResult        (from rx.py)
-    run_dir    : str
+      unified   → link_ip.sdf   (IN_i->TXPAD_i = tx_delay, RXPAD_i->OUT_i = rx_delay)
+      separated → txip.sdf + rxip.sdf
+
+    tx_result / rx_result are accepted for signature compatibility (unused).
     """
     lib_dir   = os.path.join(run_dir, "link_library")
     os.makedirs(lib_dir, exist_ok=True)
-
-    tx_path   = os.path.join(lib_dir, "tx.v")
-    rx_path   = os.path.join(lib_dir, "rx.v")
     num_lanes = cfg.link.lane_count
 
-    _write_tx(cfg, metrics, tx_result, tx_path, num_lanes)
-    _write_rx(cfg, metrics, rx_result, rx_path, num_lanes)
+    lay   = getattr(cfg, "layout", None)
+    style = getattr(lay, "link_ip_style", "unified") if lay is not None else "unified"
 
-    print(f"  [gen_verilog] tx.v -> {tx_path}")
-    print(f"  [gen_verilog] rx.v -> {rx_path}")
+    # SDF pin names match the Liberate sim models.
+    if style == "unified":
+        sdf_path = os.path.join(lib_dir, "link_ip.sdf")
+        _write_sdf(cfg, metrics, sdf_path, num_lanes,
+                   cells=[("link_ip", [("IN_", "TXPAD_", "tx"),
+                                       ("RXPAD_", "OUT_", "rx")])])
+        print(f"  [gen_verilog] link_ip.sdf -> {sdf_path}")
+    else:
+        tx_sdf = os.path.join(lib_dir, "txip.sdf")
+        rx_sdf = os.path.join(lib_dir, "rxip.sdf")
+        _write_sdf(cfg, metrics, tx_sdf, num_lanes,
+                   cells=[("txip", [("IN_", "PAD_", "tx")])])
+        _write_sdf(cfg, metrics, rx_sdf, num_lanes,
+                   cells=[("rxip", [("PAD_", "OUT_", "rx")])])
+        print(f"  [gen_verilog] txip.sdf -> {tx_sdf}")
+        print(f"  [gen_verilog] rxip.sdf -> {rx_sdf}")
 
 
 # ---------------------------------------------------------------------------
-# TX
+# SDF  (delay back-annotation for the txip / rxip library cells)
 # ---------------------------------------------------------------------------
 
-def _write_tx(cfg, metrics, tx_result, path: str, num_lanes: int) -> None:
-    # ---- pull sizing ----
-    sizing     = getattr(tx_result, "sizing",       {})
-    num_stages = sizing.get("num_stages",    2)
-    inv_sizes  = sizing.get("inverter_sizes", [])
+def _write_sdf(cfg, metrics, path: str, num_lanes: int, cells) -> None:
+    """
+    Write an SDF back-annotation file for the given library cell(s).
 
-    r_pad_ohm  = getattr(tx_result, "r_pad_ohm",   cfg.termination_hidden.r_tx_ohm)
-    c_load_fF  = getattr(tx_result, "c_load_fF",   0.0)
-    eq_enabled = getattr(tx_result, "eq_enabled",  False)
-    r_eq_ohm   = getattr(tx_result, "r_eq_ohm",    0.0)
-    c_eq_fF    = getattr(tx_result, "c_eq_fF",     0.0)
+    The Liberate sim models carry zero-delay `specify` arcs as placeholders;
+    this SDF supplies the real per-arc delays for $sdf_annotate():
 
-    # ---- timing ----
-    rise_ns = getattr(metrics, "tx_delay_rr_mid_ns", 0.0) or 0.0
-    fall_ns = getattr(metrics, "tx_delay_ff_mid_ns", 0.0) or 0.0
-    rise_ps = max(1, int(round(rise_ns * 1000)))
-    fall_ps = max(1, int(round(fall_ns * 1000)))
+        tx arcs : rise = tx_delay_rr   fall = tx_delay_ff  (driver + channel)
+        rx arcs : rise = rx_delay_rr   fall = rx_delay_ff  (pre-amp)
 
-    # ---- channel for comments ----
-    R_ch  = getattr(metrics, "ch_r_total_ohm", 0.0) or 0.0
-    C_ch  = getattr(metrics, "ch_c_total_fF",  0.0) or 0.0
-    ch_ns = 0.69 * R_ch * C_ch * 1e-6
+    *cells* is a list of (celltype, arcs) where arcs is a list of
+    (in_prefix, out_prefix, kind) with kind "tx" | "rx"; one diagonal IOPATH
+    per lane is emitted for each arc family.  (INSTANCE *) applies the arcs to
+    every instance under the $sdf_annotate scope.  The die-to-die channel RC
+    is lumped into the tx arc, matching the framework's Elmore delay model.
+    """
+    delays = {
+        "tx": (_delay_ns(metrics, "tx_delay_rr_avg_ns", "tx_delay_rr_mid_ns"),
+               _delay_ns(metrics, "tx_delay_ff_avg_ns", "tx_delay_ff_mid_ns")),
+        "rx": (_delay_ns(metrics, "rx_delay_rr_avg_ns", "rx_delay_rr_mid_ns"),
+               _delay_ns(metrics, "rx_delay_ff_avg_ns", "rx_delay_ff_mid_ns")),
+    }
 
-    # ---- power ----
-    leak_nW = getattr(metrics, "tx_leak_avg_nW", 0.0) or 0.0
-    sw_pJ   = getattr(metrics, "tx_sw_avg_pJ",   0.0) or 0.0
-    epb_pJ  = getattr(metrics, "tx_epb_pJ",      0.0) or 0.0
-    term_mW = getattr(metrics, "term_power_mW",  0.0) or 0.0
-
-    link_tag   = _link_tag(cfg)
-    r_pad_dly  = max(1, int(round(r_pad_ohm * c_load_fF * 1e-3)))
-    eq_tau_ps  = max(1, int(round(r_eq_ohm * c_eq_fF * 1e-3))) if eq_enabled else 0
-
-    L = []
-
-    # ================================================================
-    # tx_lane  —  single-lane sub-cell (mirrors SPICE subckt)
-    # ================================================================
-    L += [
-        "// " + "=" * 62,
-        f"// tx_lane -- single-lane TX cell",
-        f"// Mirrors the .subckt tx (in VDD VSS PAD) SPICE cell",
-        "// " + "=" * 62,
-        "//",
-        "// Topology:",
-        f"//   in -> [inv chain x{num_stages}] -> pre_pad -> R_PAD({r_pad_ohm:.1f} ohm) -> PAD",
+    design = os.path.splitext(os.path.basename(path))[0]
+    L = [
+        f"// {os.path.basename(path)} -- delay back-annotation for the link IP.",
+        f"// Link    : {_link_tag(cfg)}",
+        f"// tx arc  : rise={delays['tx'][0]:.6f} ns  fall={delays['tx'][1]:.6f} ns"
+        "  (driver + channel)",
+        f"// rx arc  : rise={delays['rx'][0]:.6f} ns  fall={delays['rx'][1]:.6f} ns",
+        "// Generator : chiplet_link_gen / gen_verilog.py",
+        "(DELAYFILE",
+        '  (SDFVERSION "OVI 2.1")',
+        f'  (DESIGN "{design}")',
+        "  (DIVIDER .)",
+        "  (TIMESCALE 1ns)",
     ]
-    if eq_enabled:
-        L.append(f"//   Passive EQ: R_EQ={r_eq_ohm:.2f} ohm + C_EQ={c_eq_fF:.1f} fF at input")
-    L.append("//")
-    L.append("// Inverter chain:")
-    for i, sz in enumerate(inv_sizes):
-        if isinstance(sz, (list, tuple)) and len(sz) == 2:
-            L.append(f"//   Stage {i+1}: NMOS w={sz[0]} um  PMOS w={sz[1]} um")
-        else:
-            L.append(f"//   Stage {i+1}: w={sz} um")
-    L += [
-        "//",
-        "// Timing (Liberate, mid slew/load):",
-        f"//   in->PAD rise={rise_ns:.4f} ns  fall={fall_ns:.4f} ns",
-        f"//   Channel Elmore={ch_ns:.4f} ns  (R={R_ch:.2f} ohm, C={C_ch:.1f} fF)",
-        "//",
-        "// Power (alpha=0.5):",
-        f"//   Leakage={leak_nW:.3f} nW  Switching={sw_pJ:.4f} pJ/trans",
-        f"//   Energy/bit={epb_pJ:.4f} pJ/bit",
-        f"//   Termination={term_mW:.4f} mW  "
-        + ("(AC-coupled)" if cfg.termination_hidden.ac_coupled else "(DC)"),
-        "// " + "=" * 62,
-        "",
-        "`timescale 1ps/1ps",
-        "",
-        "module tx_lane (",
-        "    input  wire in,",
-        "    inout  wire PAD,",
-        "    input  wire VDD,",
-        "    input  wire VSS",
-        ");",
-        "",
-        "    // Internal nodes",
-    ]
-    for i in range(1, num_stages):
-        L.append(f"    wire out{i};")
-    L.append("    wire pre_pad;")
-    if eq_enabled:
-        L.append("    wire eq_n;")
-    L.append("")
-
-    # passive EQ
-    if eq_enabled:
+    for celltype, arcs in cells:
         L += [
-            f"    // R_EQ={r_eq_ohm:.3f} ohm + C_EQ={c_eq_fF:.1f} fF  tau={eq_tau_ps} ps",
-            f"    assign #({eq_tau_ps}) eq_n = in;",
             "",
+            f'  (CELL (CELLTYPE "{celltype}") (INSTANCE *)',
+            "    (DELAY (ABSOLUTE",
         ]
-        first_in = "eq_n"
-    else:
-        first_in = "in"
-
-    # inverter chain
-    L.append("    // Inverter chain")
-    for i in range(num_stages):
-        in_node  = first_in       if i == 0             else f"out{i}"
-        out_node = f"out{i+1}"   if i < num_stages - 1 else "pre_pad"
-        sz = inv_sizes[i] if i < len(inv_sizes) else None
-        if sz is not None and isinstance(sz, (list, tuple)) and len(sz) == 2:
-            sz_str = f"NMOS w={sz[0]} um  PMOS w={sz[1]} um"
-        elif sz is not None:
-            sz_str = f"w={sz} um"
-        else:
-            sz_str = "size unknown"
-        L.append(f"    not u_inv{i+1} ({out_node}, {in_node});  // {sz_str}")
-    L.append("")
-
-    # R_PAD
-    L += [
-        f"    // R_PAD={r_pad_ohm:.1f} ohm  C_load={c_load_fF:.1f} fF  tau={r_pad_dly} ps",
-        f"    assign #({r_pad_dly}) PAD = pre_pad;",
-        "",
-    ]
-
-    # specify
-    L += [
-        "    // STA arc (Liberate, cell only)",
-        "    specify",
-        f"        ( posedge in => (PAD +: in) ) = ({rise_ps}, {fall_ps});",
-        f"        ( negedge in => (PAD -: in) ) = ({fall_ps}, {rise_ps});",
-        "    endspecify",
-        "",
-        "endmodule // tx_lane",
-        "",
-        "",
-    ]
-
-    # ================================================================
-    # tx  —  N-lane top (flat instantiation, mirrors N-lane SPICE)
-    # ================================================================
-    L += [
-        "// " + "=" * 62,
-        f"// tx -- {num_lanes}-lane TX top  ({link_tag})",
-        f"// Flat instantiation of {num_lanes} tx_lane cells.",
-        f"// Port names match SPICE: in0..in{num_lanes-1}, PAD0..PAD{num_lanes-1}",
-        "// " + "=" * 62,
-        "",
-        "module tx (",
-    ]
-    for i in range(num_lanes):
-        L.append(f"    input  wire in{i},")
-    for i in range(num_lanes):
-        comma = "," if i < num_lanes - 1 else ""
-        L.append(f"    inout  wire PAD{i}{comma}")
-    L += [
-        "    // VDD / VSS supplied as implicit globals in SPICE;",
-        "    // kept here for LVS consistency",
-        "    // input wire VDD,",
-        "    // input wire VSS",
-        ");",
-        "",
-        "    // supply rails",
-        "    supply1 VDD;",
-        "    supply0 VSS;",
-        "",
-        f"    // {num_lanes} lane instantiations",
-    ]
-    for i in range(num_lanes):
+        for in_pfx, out_pfx, kind in arcs:
+            rise, fall = delays[kind]
+            for i in range(num_lanes):
+                L.append(f"      (IOPATH {in_pfx}{i} {out_pfx}{i} "
+                         f"({rise:.6f}) ({fall:.6f}))")
         L += [
-            f"    tx_lane u_lane{i} (",
-            f"        .in  (in{i}),",
-            f"        .PAD (PAD{i}),",
-            f"        .VDD (VDD),",
-            f"        .VSS (VSS)",
-            f"    );",
-            "",
+            "    ))",
+            "  )",
         ]
-    L += [
-        "endmodule // tx",
-        "",
-    ]
-
-    _write_lines(path, L)
-
-
-# ---------------------------------------------------------------------------
-# RX
-# ---------------------------------------------------------------------------
-
-def _write_rx(cfg, metrics, rx_result, path: str, num_lanes: int) -> None:
-    # ---- pull sizing ----
-    sizing     = getattr(rx_result, "sizing",      {})
-    num_stages = sizing.get("num_stages",    2)
-    inv_sizes  = sizing.get("inverter_sizes", [])
-
-    r_rx_ohm   = getattr(rx_result, "r_rx_ohm",   cfg.termination_hidden.r_rx_ohm)
-    ac_coupled = getattr(rx_result, "ac_coupled",  cfg.termination_hidden.ac_coupled)
-    c_ac_fF    = getattr(rx_result, "c_ac_fF",     0.0)
-
-    # ---- timing ----
-    rx_rise_ns = getattr(metrics, "rx_delay_rr_mid_ns", None)
-    rx_fall_ns = getattr(metrics, "rx_delay_ff_mid_ns", None)
-    tx_rise_ns = getattr(metrics, "tx_delay_rr_mid_ns", 0.0) or 0.0
-    tx_fall_ns = getattr(metrics, "tx_delay_ff_mid_ns", 0.0) or 0.0
-    sym_note   = ""
-    if rx_rise_ns is None:
-        rx_rise_ns = tx_rise_ns
-        sym_note   = "  // mirrored from TX"
-    if rx_fall_ns is None:
-        rx_fall_ns = tx_fall_ns
-
-    R_ch  = getattr(metrics, "ch_r_total_ohm", 0.0) or 0.0
-    C_ch  = getattr(metrics, "ch_c_total_fF",  0.0) or 0.0
-    ch_ns = 0.69 * R_ch * C_ch * 1e-6
-
-    total_rise_ns = tx_rise_ns + ch_ns + rx_rise_ns
-    total_fall_ns = tx_fall_ns + ch_ns + rx_fall_ns
-    total_rise_ps = max(1, int(round(total_rise_ns * 1000)))
-    total_fall_ps = max(1, int(round(total_fall_ns * 1000)))
-
-    # ---- power ----
-    leak_nW = getattr(metrics, "rx_leak_avg_nW", 0.0) or 0.0
-    sw_pJ   = getattr(metrics, "rx_sw_avg_pJ",   0.0) or 0.0
-    epb_pJ  = getattr(metrics, "rx_epb_pJ",      0.0) or 0.0
-    term_mW = getattr(metrics, "term_power_mW",  0.0) or 0.0
-
-    link_tag  = _link_tag(cfg)
-    ac_tau_ps = max(1, int(round(r_rx_ohm * c_ac_fF * 1e-3))) if (ac_coupled and c_ac_fF > 0) else 0
-
-    L = []
-
-    # ================================================================
-    # rx_lane  —  single-lane sub-cell
-    # ================================================================
-    L += [
-        "// " + "=" * 62,
-        f"// rx_lane -- single-lane RX cell",
-        f"// Mirrors .subckt rx PAD VDD VSS DOUT from rx.py",
-        "// " + "=" * 62,
-        "//",
-        "// Topology:",
-    ]
-    if ac_coupled:
-        L += [
-            f"//   PAD -> C_AC({c_ac_fF:.1f} fF) -> ac_n -> R_TERM({r_rx_ohm:.1f} ohm) -> VSS",
-            f"//   ac_n -> [inv chain x{num_stages}] -> DOUT",
-        ]
-    else:
-        L.append(f"//   PAD -> R_TERM({r_rx_ohm:.1f} ohm) -> [inv chain x{num_stages}] -> DOUT")
-    L.append("//")
-    L.append("// Inverter chain:")
-    for i, sz in enumerate(inv_sizes):
-        if isinstance(sz, (list, tuple)) and len(sz) == 2:
-            L.append(f"//   Stage {i+1}: NMOS w={sz[0]} um  PMOS w={sz[1]} um")
-        else:
-            L.append(f"//   Stage {i+1}: w={sz} um")
-    L += [
-        "//",
-        "// Timing (full link: TX + channel Elmore + RX cell):",
-        f"//   TX   rise={tx_rise_ns:.4f} ns  fall={tx_fall_ns:.4f} ns",
-        f"//   CH   Elmore={ch_ns:.4f} ns  (R={R_ch:.2f} ohm, C={C_ch:.1f} fF)",
-        f"//   RX   rise={rx_rise_ns:.4f} ns  fall={rx_fall_ns:.4f} ns{sym_note}",
-        f"//   TOTAL rise={total_rise_ns:.4f} ns  fall={total_fall_ns:.4f} ns",
-        "// NOTE: specify on PAD->DOUT encodes full link delay.",
-        "//",
-        "// Power (alpha=0.5):",
-        f"//   Leakage={leak_nW:.3f} nW  Switching={sw_pJ:.4f} pJ/trans",
-        f"//   Energy/bit={epb_pJ:.4f} pJ/bit",
-        f"//   Termination={term_mW:.4f} mW  "
-        + ("(AC-coupled)" if ac_coupled else "(DC)"),
-        "// " + "=" * 62,
-        "",
-        "`timescale 1ps/1ps",
-        "",
-        "module rx_lane (",
-        "    input  wire PAD,",
-        "    output wire DOUT,",
-        "    input  wire VDD,",
-        "    input  wire VSS",
-        ");",
-        "",
-        "    // Internal nodes",
-    ]
-    if ac_coupled:
-        L.append("    wire ac_n;")
-        chain_input = "ac_n"
-    else:
-        chain_input = "PAD"
-    for i in range(1, num_stages):
-        L.append(f"    wire rx_out{i};")
-    L.append("")
-
-    # AC coupling / termination
-    if ac_coupled:
-        if c_ac_fF > 0.0:
-            L += [
-                f"    // C_AC={c_ac_fF:.1f} fF  R_TERM={r_rx_ohm:.1f} ohm  tau={ac_tau_ps} ps",
-                f"    assign #({ac_tau_ps}) ac_n = PAD;",
-                "",
-            ]
-        else:
-            L += [
-                "    // AC-coupled (C_AC not yet resolved)",
-                "    assign ac_n = PAD;",
-                "",
-            ]
-    else:
-        L += [
-            f"    // DC termination: R_TERM={r_rx_ohm:.1f} ohm to VSS",
-            "",
-        ]
-
-    # inverter chain
-    L.append("    // Input buffer / slicer chain")
-    for i in range(num_stages):
-        in_node  = chain_input     if i == 0             else f"rx_out{i}"
-        out_node = f"rx_out{i+1}" if i < num_stages - 1 else "DOUT"
-        sz = inv_sizes[i] if i < len(inv_sizes) else None
-        if sz is not None and isinstance(sz, (list, tuple)) and len(sz) == 2:
-            sz_str = f"NMOS w={sz[0]} um  PMOS w={sz[1]} um"
-        elif sz is not None:
-            sz_str = f"w={sz} um"
-        else:
-            sz_str = "size unknown"
-        L.append(f"    not u_inv{i+1} ({out_node}, {in_node});  // {sz_str}")
-    L.append("")
-
-    # specify — full link delay
-    L += [
-        "    // STA arc: full link delay (TX + channel + RX)",
-        "    specify",
-        f"        ( posedge PAD => (DOUT +: PAD) ) = ({total_rise_ps}, {total_fall_ps});",
-        f"        ( negedge PAD => (DOUT -: PAD) ) = ({total_fall_ps}, {total_rise_ps});",
-        "    endspecify",
-        "",
-        "endmodule // rx_lane",
-        "",
-        "",
-    ]
-
-    # ================================================================
-    # rx  —  N-lane top
-    # ================================================================
-    L += [
-        "// " + "=" * 62,
-        f"// rx -- {num_lanes}-lane RX top  ({link_tag})",
-        f"// Flat instantiation of {num_lanes} rx_lane cells.",
-        f"// Port names match SPICE: PAD0..PAD{num_lanes-1}, DOUT0..DOUT{num_lanes-1}",
-        "// " + "=" * 62,
-        "",
-        "module rx (",
-    ]
-    for i in range(num_lanes):
-        L.append(f"    input  wire PAD{i},")
-    for i in range(num_lanes):
-        comma = "," if i < num_lanes - 1 else ""
-        L.append(f"    output wire DOUT{i}{comma}")
-    L += [
-        ");",
-        "",
-        "    supply1 VDD;",
-        "    supply0 VSS;",
-        "",
-        f"    // {num_lanes} lane instantiations",
-    ]
-    for i in range(num_lanes):
-        L += [
-            f"    rx_lane u_lane{i} (",
-            f"        .PAD  (PAD{i}),",
-            f"        .DOUT (DOUT{i}),",
-            f"        .VDD  (VDD),",
-            f"        .VSS  (VSS)",
-            f"    );",
-            "",
-        ]
-    L += [
-        "endmodule // rx",
-        "",
-    ]
+    L += [")", ""]
 
     _write_lines(path, L)
 
@@ -427,6 +116,15 @@ def _write_rx(cfg, metrics, rx_result, path: str, num_lanes: int) -> None:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _delay_ns(metrics, *names) -> float:
+    """First non-None metrics attribute among *names, as float ns (else 0.0)."""
+    for n in names:
+        v = getattr(metrics, n, None)
+        if v is not None:
+            return float(v)
+    return 0.0
+
 
 def _link_tag(cfg) -> str:
     return (f"{cfg.link.pkg_type}  {cfg.link.reach_mm} mm  "

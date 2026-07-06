@@ -18,17 +18,17 @@
 #
 #           Col0   Col1    Col2   Col3    Col4   Col5    Col6   Col7
 #          ---------------------------------------------------------------
-other  -   other  -   other  -   other  -   # R00: txdatasb . txcksb . rxcksb . rxdatasb .
+txdatasb  -  txcksb  -  rxcksb  -  rxdatasb  -  # R00: txdatasb . txcksb . rxcksb . rxdatasb .
 -   vdd  -   vdd  -   vdd  -   vdd         # R01: . VCCIO . VCCIO . VCCIO . VCCIO
 vss  -   vss  -   vss  -   vss  -          # R02: VSS . VSS . VSS . VSS .
 -   tx  -   tx  -   rx  -   rx             # R03: . Txdata0 . Txdata7 . Rxdata6 . Rxdata1
-vss  -   other  -   vss  -   other  -      # R04: VSS . Txckn . VSS . Rxckp .
+vss  -  Txckn  -  vss  -  Rxckp  -      # R04: VSS . Txckn . VSS . Rxckp .
 -   vss  -   vss  -   vss  -   vss         # R05: . VSS . VSS . VSS . VSS
-vdd  -   other  -   vdd  -   other  -      # R06: VCCIO . Txckp . VCCIO . Rxckn .
+vdd  -  Txckp  -  vdd  -  Rxckn  -      # R06: VCCIO . Txckp . VCCIO . Rxckn .
 -   tx  -   tx  -   rx  -   rx             # R07: . Txdata1 . Txdata6 . Rxdata7 . Rxdata0
 vdd  -   vss  -   vdd  -   vss  -          # R08: VCCIO . VSS . VCCIO . VSS .
 -   tx  -   tx  -   rx  -   rx             # R09: . Txdata3 . Txdata4 . Rxdata5 . Rxdata2
-vdd  -   other  -   vdd  -   other  -      # R10: VCCIO . Txvld . VCCIO . Rxtrk .
+vdd  -  Txvld  -  vdd  -  Rxtrk  -      # R10: VCCIO . Txvld . VCCIO . Rxtrk .
 -   vss  -   vss  -   vss  -   vss         # R11: . VSS . VSS . VSS . VSS
-vss  -   other  -   vss  -   other  -      # R12: VSS . Txtrk . VSS . Rxvld .
+vss  -  Txtrk  -  vss  -  Rxvld  -      # R12: VSS . Txtrk . VSS . Rxvld .
 -   tx  -   tx  -   rx  -   rx             # R13 (die edge): . Txdata2 . Txdata5 . Rxdata4 . Rxdata3

@@ -69,6 +69,11 @@ class ProcessConfig:
     #   "spice_lib"       — .lib "<lib_path>" <corner>   (single SPICE library, default).
     #   "spectre_include" — Spectre 'include' of <lib_path> + allModels.scs alongside it.
     model_include_format: str = "spice_lib"
+    # Path to the technology LEF for this PDK (e.g. FreePDK45 gscl45nm.lef).
+    # When set, gen_lef.py and area.py derive layer names, DB units, the
+    # manufacturing grid, and metal width/spacing from it instead of the
+    # hardcoded per-node defaults.  Optional: falls back to defaults if unset.
+    tech_lef_path: Optional[str] = None
 
 
 @dataclass
@@ -253,6 +258,11 @@ class LayoutConfig:
     bump_map_file:    Optional[str] = None  # path to .txt (absolute or relative to config dir)
     tx_signal_pairs:  Optional[list] = None  # List[area.SignalPair] — computed from bump map
     rx_signal_pairs:  Optional[list] = None  # List[area.SignalPair] — computed from bump map
+    # Collateral packaging: "unified" → single link_ip.{v,lib,lef,sdf} (TX+RX in
+    # one bidirectional macro); "separated" → distinct txip.* and rxip.* cells.
+    link_ip_style:    str = "unified"
+    # Bump-edge → block-boundary keep-out (um). None → default (P − D)/2.
+    edge_keepout_um:  Optional[float] = None
 
 
 @dataclass
@@ -593,11 +603,20 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
             bm = area_mod.load_bump_map(bump_map_file, lane_count)
             tx_pairs = area_mod.get_signal_pairs(bm, "tx")
             rx_pairs = area_mod.get_signal_pairs(bm, "rx")
+        link_ip_style = str(layout_raw.get("link_ip_style", "unified")).lower()
+        if link_ip_style not in ("unified", "separated"):
+            raise ValueError(
+                f"[config] layout.link_ip_style must be 'unified' or "
+                f"'separated', got '{link_ip_style}'."
+            )
+        edge_keepout = layout_raw.get("edge_keepout_um", None)
         layout_cfg = LayoutConfig(
             bump_map_enabled = bm_enabled,
             bump_map_file    = bump_map_file,
             tx_signal_pairs  = tx_pairs,
             rx_signal_pairs  = rx_pairs,
+            link_ip_style    = link_ip_style,
+            edge_keepout_um  = (float(edge_keepout) if edge_keepout is not None else None),
         )
 
     # Area hidden density constants — optional (defaults live in area.py)
@@ -825,9 +844,11 @@ def _generate_point_collateral(cfg, ch_result, eq_result, term_result,
       1. Initial RX Liberate  (tx_result=None) → PAD input cap
       2. TX Liberate           (full lane count, with optional sizing override)
       3. RX re-characterisation (with real TX output slew)
+      3b. Unified link_ip Liberate run (deliverable, link_ip_style=unified)
       4. get_metrics.extract()
 
-    Returns (tx_result, rx_result, metrics).
+    Returns (tx_result, rx_result, metrics, link_dir);
+    link_dir is None when link_ip_style == "separated".
     """
     import tx as tx_mod
     import rx as rx_mod
@@ -866,12 +887,22 @@ def _generate_point_collateral(cfg, ch_result, eq_result, term_result,
                                   tx_result=tx_result)
     print(rx_result.report())
 
+    # 3b. Unified link_ip deliverable run (combines the generated txip.scs +
+    #     rxip.scs into one bidirectional cell and characterizes both arc
+    #     families over the union sweep grid).
+    link_dir = None
+    lay = getattr(cfg, "layout", None)
+    if getattr(lay, "link_ip_style", "unified") == "unified":
+        print("  Running unified link_ip characterisation...")
+        import link as link_mod
+        link_dir = link_mod.characterize(cfg, tx_result, rx_result, point_dir)
+
     # 4. Metrics extraction
     metrics = get_metrics.extract(cfg, ch_result, eq_result, term_result,
                                   tx_result, point_dir)
     print(metrics.report())
 
-    return tx_result, rx_result, metrics
+    return tx_result, rx_result, metrics, link_dir
 
 
 def run_single(cfg: Config, run_dir: str) -> None:
@@ -1024,7 +1055,7 @@ def run_single(cfg: Config, run_dir: str) -> None:
                 message        = "",
             )
 
-            tx_result, rx_result, metrics = _generate_point_collateral(
+            tx_result, rx_result, metrics, link_dir = _generate_point_collateral(
                 cfg_liberate, ch_result, eq_result, term_result, point_dir,
                 tx_sizing_override=tx_sizing_override,
             )
@@ -1042,7 +1073,7 @@ def run_single(cfg: Config, run_dir: str) -> None:
             print(area_result.report())
 
             if cfg.output.generate_verilog:
-                print("  \u2192 Generating behavioral Verilog models...")
+                print("  \u2192 Generating SDF back-annotation...")
                 import gen_verilog
                 gen_verilog.generate(cfg_point, metrics, tx_result,
                                     rx_result, point_dir)
@@ -1053,7 +1084,9 @@ def run_single(cfg: Config, run_dir: str) -> None:
                                 rx_result, point_dir, area_result=area_result)
 
             _collect_link_library(point_dir, tx_result.tx_dir,
-                                  rx_result.rx_dir)
+                                  rx_result.rx_dir, link_dir=link_dir,
+                                  style=getattr(cfg_point.layout, "link_ip_style",
+                                                "unified") if cfg_point.layout else "unified")
             return idx, metrics
 
         point_results = {}  # idx → metrics
@@ -1090,7 +1123,7 @@ def run_single(cfg: Config, run_dir: str) -> None:
         # No co-opt or exploration failed — single point, default sizing
         print("  Generating full collateral with default config sizing...")
         cfg_liberate = copy.deepcopy(cfg)
-        tx_result, rx_result, metrics = _generate_point_collateral(
+        tx_result, rx_result, metrics, link_dir = _generate_point_collateral(
             cfg_liberate, ch_result, eq_result, term_result, run_dir,
         )
 
@@ -1107,7 +1140,7 @@ def run_single(cfg: Config, run_dir: str) -> None:
         print(area_result.report())
 
         if cfg.output.generate_verilog:
-            print("  \u2192 Generating behavioral Verilog models...")
+            print("  \u2192 Generating SDF back-annotation...")
             import gen_verilog
             gen_verilog.generate(cfg, metrics, tx_result, rx_result, run_dir)
         if cfg.output.generate_lef:
@@ -1116,7 +1149,10 @@ def run_single(cfg: Config, run_dir: str) -> None:
             gen_lef.generate(cfg, metrics, tx_result, rx_result, run_dir,
                              area_result=area_result)
 
-        _collect_link_library(run_dir, tx_result.tx_dir, rx_result.rx_dir)
+        _collect_link_library(run_dir, tx_result.tx_dir, rx_result.rx_dir,
+                              link_dir=link_dir,
+                              style=getattr(cfg.layout, "link_ip_style",
+                                            "unified") if cfg.layout else "unified")
 
         # Write recommended_point.txt for single-point runs (area section only,
         # since there is no Pareto exploration TX/RX parameter table to report).
@@ -1538,37 +1574,43 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
     print(f"  → Pareto summary figure: {plot_path}")
 
 
-def _collect_link_library(run_dir: str, tx_dir: str, rx_dir: str) -> None:
+def _collect_link_library(run_dir: str, tx_dir: str, rx_dir: str,
+                          link_dir: str = None,
+                          style: str = "unified") -> None:
     """
-    Gather all generated library collateral (.v, .scs, .lib, .lef) into a
-    single link_library/ folder under run_dir.
+    Gather the generated library collateral (.scs, .lib, .v, .lef, .sdf) into
+    a single link_library/ folder under run_dir.
 
-    Files collected:
-        txip.scs           — TX SPICE netlist (Liberate input)
-        rxip.scs           — RX SPICE netlist (Liberate input)
-        txip_nldm.lib      — TX timing/power library (Liberate output)
-        rxip_nldm.lib      — RX timing/power library (Liberate output)
-        txip.v             — TX Verilog model from Liberate (write_verilog)
-        rxip.v             — RX Verilog model from Liberate (write_verilog)
-        tx.v               — TX behavioral Verilog (gen_verilog, if generated)
-        rx.v               — RX behavioral Verilog (gen_verilog, if generated)
-        link_ip.lef        — Physical LEF macro (gen_lef, if generated)
+    unified   (link_dir set): link_ip.{scs,lib,v,lef,sdf} — one cell.
+    separated               : txip.* + rxip.* — one cell per direction.
+    (in-place entries were written directly into link_library/ by their
+    generators: gen_verilog → *.sdf, gen_lef → *.lef)
     """
     lib_dir = os.path.join(run_dir, "link_library")
     os.makedirs(lib_dir, exist_ok=True)
 
-    # Mapping: (source_path, dest_filename)
-    candidates = [
-        (os.path.join(tx_dir, "txip.scs"),                    "txip.scs"),
-        (os.path.join(rx_dir, "rxip.scs"),                    "rxip.scs"),
-        (os.path.join(tx_dir, "LIBRARY", "txip_nldm.lib"),    "txip_nldm.lib"),
-        (os.path.join(rx_dir, "LIBRARY", "rxip_nldm.lib"),    "rxip_nldm.lib"),
-        (os.path.join(tx_dir, "LIBRARY", "txip.v"),           "txip.v"),
-        (os.path.join(rx_dir, "LIBRARY", "rxip.v"),           "rxip.v"),
-        (os.path.join(run_dir, "link_library", "tx.v"),       None),   # already in place
-        (os.path.join(run_dir, "link_library", "rx.v"),       None),   # already in place
-        (os.path.join(run_dir, "link_library", "link_ip.lef"), None),  # already in place
-    ]
+    # Mapping: (source_path, dest_filename); dest None → already in place
+    if style == "unified" and link_dir is not None:
+        candidates = [
+            (os.path.join(link_dir, "link_ip.scs"),                 "link_ip.scs"),
+            (os.path.join(link_dir, "LIBRARY", "link_ip_nldm.lib"), "link_ip_nldm.lib"),
+            (os.path.join(link_dir, "LIBRARY", "link_ip.v"),        "link_ip.v"),
+            (os.path.join(run_dir, "link_library", "link_ip.lef"),  None),
+            (os.path.join(run_dir, "link_library", "link_ip.sdf"),  None),
+        ]
+    else:
+        candidates = [
+            (os.path.join(tx_dir, "txip.scs"),                    "txip.scs"),
+            (os.path.join(rx_dir, "rxip.scs"),                    "rxip.scs"),
+            (os.path.join(tx_dir, "LIBRARY", "txip_nldm.lib"),    "txip_nldm.lib"),
+            (os.path.join(rx_dir, "LIBRARY", "rxip_nldm.lib"),    "rxip_nldm.lib"),
+            (os.path.join(tx_dir, "LIBRARY", "txip.v"),           "txip.v"),
+            (os.path.join(rx_dir, "LIBRARY", "rxip.v"),           "rxip.v"),
+            (os.path.join(run_dir, "link_library", "txip.lef"),   None),
+            (os.path.join(run_dir, "link_library", "rxip.lef"),   None),
+            (os.path.join(run_dir, "link_library", "txip.sdf"),   None),
+            (os.path.join(run_dir, "link_library", "rxip.sdf"),   None),
+        ]
 
     print("\n  Collecting link collateral...")
     collected = []
