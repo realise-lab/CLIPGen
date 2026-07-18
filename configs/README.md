@@ -259,6 +259,28 @@ Standalone TX sizing: automatically find the inverter chain configuration that m
 
 ---
 
+## `tx_fixed_sizing` *(hidden — advanced)*
+
+Pin the TX inverter chain to an exact, user-chosen geometry instead of letting `co_opt`/`tx_sizing` search for one — e.g. to replicate a specific published/reference driver chain for a benchmarking comparison. Only takes effect when `co_opt` is disabled (or fails to find a feasible point) and `tx_sizing` is disabled; `co_opt`, if enabled, always overrides it. Chain widths use the same geometric-scaling model `co_opt` uses internally: stage `i` NMOS width = `w_n_um * stage_ratio**i` (from `transistor.w_n_um`), PMOS width = that × `beta_ratio`, for `i` in `[0, num_stages)`. RX sizing is unaffected — pin it separately via `rx.w_preamp_n_um`/`w_preamp_p_um`/`w_buf_n_um`/`w_buf_p_um` (already always user-set, no search needed).
+
+| Field | Description |
+|---|---|
+| `enabled` | Enable the fixed TX chain. |
+| `num_stages` | Number of inverter stages in the chain (e.g. paper's driver chain stage count). |
+| `stage_ratio` | Geometric fanout between successive stages (stage `i+1` NMOS width / stage `i` NMOS width). |
+| `beta_ratio` | PMOS/NMOS width ratio, applied uniformly to every stage. |
+
+```json
+"tx_fixed_sizing": {
+    "enabled": true,
+    "num_stages": 4,
+    "stage_ratio": 3.0,
+    "beta_ratio": 2.0
+}
+```
+
+---
+
 ## `rx_sizing` *(hidden — advanced)*
 
 Standalone RX buffer sizing optimisation. **Disabled by default** — use `co_opt`. Separate RX sizing ignores the TX output slew dependency and produces suboptimal results.

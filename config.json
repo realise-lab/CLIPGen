@@ -1,14 +1,15 @@
 {
   "pdk": "./configs/freepdk45.json",
   "process": {
-    "lib_path": "/Path/to/FreePDK45/ncsu_basekit/models/hspice/tran_models/"
+    "lib_path": "/ALL_PDK/FreePDK45/ncsu_basekit/models/hspice/tran_models/"
   },
   "link": {
     "pkg_type": "silicon",
     "reach_mm": 20,
-    "bump_pitch_um": 100,
+    "bump_pitch_um": 25,
     "data_rate_Gbps": 16,
-    "lane_count": 8
+    "lane_count": 8,
+    "alpha": 0.5
   },
   "clocking": {
     "enabled": true,
@@ -25,10 +26,10 @@
     }
   },
   "equalization": {
-    "enabled": "auto"
+    "eq_level": "auto"
   },
   "termination": {
-    "enabled": "auto"
+    "term_level": "auto"
   },
   "layout": {
     "bump_map_enabled": true,

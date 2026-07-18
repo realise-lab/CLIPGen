@@ -5,7 +5,7 @@
     "model_include_format": "hspice_ptm",
     "vdd": 1.1,
     "temp": 25,
-    "tech_lef_path": "/Path/to/FreePDK45/osu_soc/lib/files/gscl45nm.lef"
+    "tech_lef_path": "/ALL_PDK/FreePDK45/osu_soc/lib/files/gscl45nm.lef"
   },
   "transistor": {
     "nmos_name": "nmos_vtg",
@@ -82,6 +82,7 @@
     "esd_fine_pitch_threshold_um": 10.0,
     "esd_silicon_interposer_fF": 27.0,
     "esd_organic_fF": 225.0,
+    "predriver_r_ohm": 0.0,
     "esd_levels": [
       [5.0, 0.33, "minimal"],
       [20.0, 0.67, "moderate"],
