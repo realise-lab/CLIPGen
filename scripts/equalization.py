@@ -59,16 +59,20 @@ class EqualizationResult:
     # Equalizer components (zero when equalization not used)
     R_eq_ohm:            float
     C_eq_fF:             float
-    f_zero_GHz:          float   # equalizer zero frequency (should ≈ f_3dB)
+    f_zero_GHz:          float   # 1/(2π·R_eq·C_eq), informational only
+
+    # Provenance of the level choice
+    level_forced:        bool = False   # True = pinned by config, False = from loss
 
     def report(self) -> str:
+        origin = "forced by config" if self.level_forced else "auto from loss"
         if self.use_equalization:
             decision = f"ENABLED — Level {self.eq_level} ({self.eq_level_label})"
         else:
-            decision = "NOT NEEDED — Level 0 (none)"
+            decision = f"NO EQ — Level {self.eq_level} ({self.eq_level_label})"
         lines = [
             "=== Equalization ===",
-            f"  Decision         : {decision}",
+            f"  Decision         : {decision}  [{origin}]",
             f"  Channel f_3dB    : {self.f_3dB_GHz:.3f} GHz",
             f"  Nyquist freq     : {self.nyquist_GHz:.1f} GHz",
             f"  Loss at Nyquist  : {self.loss_dB_nyquist:.2f} dB  (threshold: {self.loss_threshold_dB:.1f} dB)",
@@ -81,7 +85,7 @@ class EqualizationResult:
                 f"  Equalizer zero   : {self.f_zero_GHz:.3f} GHz",
             ]
         else:
-            lines.append("  No equalization required.")
+            lines.append("  No equalization applied (level fraction = 0).")
         return "\n".join(lines)
 
 
@@ -93,24 +97,26 @@ def get_equalization(cfg, ch_result, term_result=None) -> EqualizationResult:
     """
     Decide whether passive equalization is needed and compute R_eq, C_eq.
 
-    Graduated equalization: the equalizer strength (eq_cap_fraction) is
-    selected from a tiered table based on the channel loss at Nyquist.
-    Higher loss → larger fraction → stronger pre-emphasis.
+    Graduated equalization: the equalizer strength (eq_cap_fraction) comes from
+    a tiered table.  cfg.equalization.eq_level picks the tier — "auto" selects
+    it from the channel loss at Nyquist (higher loss → larger fraction →
+    stronger pre-emphasis), any other value forces that tier regardless of loss.
 
-    Level table (from config or DEFAULT_EQ_LEVELS):
+    Level table (from config or DEFAULT_EQ_LEVELS), as used by "auto":
         Level 0 "none"       : loss <  1× threshold  → fraction = 0
         Level 1 "light"      : loss <  2× threshold  → fraction = 0.05
         Level 2 "moderate"   : loss <  3× threshold  → fraction = 0.10
         Level 3 "strong"     : loss <  5× threshold  → fraction = 0.15
         Level 4 "aggressive" : loss >= 5× threshold  → fraction = 0.20
 
-    Equalizer sizing (unchanged from original):
-        Place the zero at the channel's -3dB corner so the combined
-        channel + equalizer response is flat up to Nyquist.
+    Equalizer sizing — behavioral cost model, not a circuit design:
+        The R/C values model the energy and delay COST of equalization
+        (stronger EQ -> more switched capacitance -> more energy, plus a
+        mild series-R delay penalty), scaled to the channel being driven.
+        They are not sized for zero-pole cancellation.
 
-        C_eq = eq_cap_fraction * C_channel
-        R_eq = (R_channel * C_channel) / C_eq
-             = R_channel / eq_cap_fraction
+        C_eq = eq_cap_fraction * C_channel   (switched cap -> energy cost)
+        R_eq = eq_cap_fraction * R_channel   (series R -> mild delay cost)
     """
     eq_cfg = cfg.equalization
     hid    = cfg.equalization_hidden
@@ -134,11 +140,22 @@ def get_equalization(cfg, ch_result, term_result=None) -> EqualizationResult:
         eq_levels = DEFAULT_EQ_LEVELS
 
     threshold = eq_cfg.loss_threshold_dB
-    eq_level = 0
-    eq_label = "none"
-    eq_frac = 0.0
+    requested = getattr(eq_cfg, "eq_level", "auto")
+    forced    = requested != "auto"
 
-    if eq_cfg.enabled == "auto" or eq_cfg.enabled is True:
+    if forced:
+        # User pinned a tier: take it verbatim, whatever the channel loss says.
+        match = [(idx, frac, label) for idx, (_, frac, label) in enumerate(eq_levels)
+                 if label == requested]
+        if not match:
+            raise ValueError(
+                f"equalization.eq_level = '{requested}' is not in the level table "
+                f"(labels: {[lv[2] for lv in eq_levels]}).")
+        eq_level, eq_frac, eq_label = match[0]
+    else:
+        eq_level = 0
+        eq_label = "none"
+        eq_frac = 0.0
         for idx, (mult, frac, label) in enumerate(eq_levels):
             if mult == 0:
                 # Catch-all: highest level
@@ -161,7 +178,7 @@ def get_equalization(cfg, ch_result, term_result=None) -> EqualizationResult:
 
     if use_eq:
         C_eq_fF  = eq_frac * C_ch
-        R_eq_ohm = (R_ch * C_ch) / C_eq_fF   # = R_ch / eq_frac
+        R_eq_ohm = eq_frac * R_ch   # cost model: mild, level-proportional penalty
 
         # -------------------------------------------------------------
         # Cap R_eq so the EQ series resistance does not dominate the
@@ -180,23 +197,26 @@ def get_equalization(cfg, ch_result, term_result=None) -> EqualizationResult:
         # When violated, increase eq_frac (and C_eq) so R_eq drops
         # while keeping the EQ zero at f_3dB.
         # -------------------------------------------------------------
-        data_rate_Hz = lk.data_rate_Gbps * 1e9
-        ui_s         = 1.0 / data_rate_Hz
-        max_eq_rc_ui = getattr(hid, 'max_eq_rc_ui', 5.0)
-
-        # Estimate total downstream capacitance (channel + AC coupling)
-        c_downstream_fF = C_ch
-        if term_result is not None and hasattr(term_result, 'c_ac_pF'):
-            c_downstream_fF += term_result.c_ac_pF * 1000.0  # pF → fF
-        R_eq_max = max_eq_rc_ui * ui_s / (c_downstream_fF * 1e-15)
-
-        if R_eq_ohm > R_eq_max and R_eq_max > 0:
-            R_eq_ohm = R_eq_max
-            eq_frac  = R_ch / R_eq_ohm          # recalculate fraction
-            C_eq_fF  = eq_frac * C_ch            # recalculate Ceq
-            print(f"  [EQ] R_eq capped at {R_eq_ohm:.2f} Ohm  "
-                  f"(max_eq_rc_ui={max_eq_rc_ui}, "
-                  f"eq_frac raised to {eq_frac:.4f})")
+        # Cap disabled: it silently overrode the eq_levels fraction (raising
+        # eq_frac well above 1 for long-reach channels), so C_eq no longer
+        # tracked the configured level table.
+        # data_rate_Hz = lk.data_rate_Gbps * 1e9
+        # ui_s         = 1.0 / data_rate_Hz
+        # max_eq_rc_ui = getattr(hid, 'max_eq_rc_ui', 5.0)
+        #
+        # # Estimate total downstream capacitance (channel + AC coupling)
+        # c_downstream_fF = C_ch
+        # if term_result is not None and hasattr(term_result, 'c_ac_pF'):
+        #     c_downstream_fF += term_result.c_ac_pF * 1000.0  # pF → fF
+        # R_eq_max = max_eq_rc_ui * ui_s / (c_downstream_fF * 1e-15)
+        #
+        # if R_eq_ohm > R_eq_max and R_eq_max > 0:
+        #     R_eq_ohm = R_eq_max
+        #     eq_frac  = R_ch / R_eq_ohm          # recalculate fraction
+        #     C_eq_fF  = eq_frac * C_ch            # recalculate Ceq
+        #     print(f"  [EQ] R_eq capped at {R_eq_ohm:.2f} Ohm  "
+        #           f"(max_eq_rc_ui={max_eq_rc_ui}, "
+        #           f"eq_frac raised to {eq_frac:.4f})")
 
         f_zero_GHz = 1.0 / (2.0 * math.pi * R_eq_ohm * C_eq_fF * 1e-15) * 1e-9
     else:
@@ -216,4 +236,5 @@ def get_equalization(cfg, ch_result, term_result=None) -> EqualizationResult:
         R_eq_ohm          = R_eq_ohm,
         C_eq_fF           = C_eq_fF,
         f_zero_GHz        = f_zero_GHz,
+        level_forced      = forced,
     )

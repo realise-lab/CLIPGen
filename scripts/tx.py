@@ -670,6 +670,7 @@ def _gen_txip_scs(
     cc_ratio_trace:    float = 0.4,
     cc_ratio_pad:      float = 0.2,
     signal_pairs:      Optional[list] = None,
+    predriver_r_ohm:   float = 0.0,
 ) -> str:
     """
     Return the full txip.scs SPICE text.
@@ -687,6 +688,14 @@ def _gen_txip_scs(
                        R_tr2_ohm, C_tr2_fF,
                        R_tr3_ohm, C_tr_far_fF,
         R_pad_ipos_ohm, C_pad_ipos_fF         — from ch_result
+
+    predriver_r_ohm : fixed series R (ohm) inserted between the driver's
+        last stage and the channel's C_pad_chip/C_esd node, via the existing
+        Req device's equalization==0 branch (0 = not modeled, the template
+        default of a near-zero 0.001 ohm placeholder is left untouched).
+        Models a fixed physical predriver output resistance — independent
+        of, and always in addition to, the switched Req/Ceq equalization
+        network (equalization==1 branch), which is unaffected.
 
     Structure of the output:
         <header from template (simulator/include/.param lines, all patched)>
@@ -760,6 +769,18 @@ def _gen_txip_scs(
             unit_subckt,
         )
 
+    # --- Fixed TX predriver series resistance (independent of equalization) ---
+    # Reuses the Req device's equalization==0 branch (template default: a
+    # near-zero 0.001 ohm placeholder).  Only patched when configured > 0,
+    # so every config that doesn't set predriver_r_ohm gets byte-identical
+    # output to before this parameter existed.
+    if predriver_r_ohm and predriver_r_ohm > 0.0:
+        unit_subckt = re.sub(
+            r"(Req\s+\S+\s+\S+\s+'equalization==1 \? [\d.]+\s*:\s*)[\d.]+(')",
+            rf"\g<1>{predriver_r_ohm:.4f}\g<2>",
+            unit_subckt,
+        )
+
     # --- When channel RC is active, patch all component .param values ---
     if use_channel_rc and ch_result is not None:
         # Map: .param name -> value string
@@ -816,10 +837,10 @@ def _append_mos(lines, mos_type, stage_idx, out_node, in_node,
     bulk   = "VSS" if mos_type == "n" else "VDD"
 
     if spec.is_finfet:
-        # FinFET: width_um actually holds nfin count; L in nm
+        # FinFET: width_um is a physical width in um; quantise to fin count.
         nfin_max = spec.nfin_max
         l_nm = int(round(l_um * 1000))
-        nfin_total = max(1, int(round(width_um)))
+        nfin_total = spec.w_to_nfin(width_um)
         if nfin_total <= nfin_max:
             lines.append(
                 f"{prefix}{stage_idx} {out_node} {in_node} {bulk} {bulk} "
@@ -1054,6 +1075,7 @@ def gen_tx_only_run(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
         cc_ratio_trace     = cc_ratio_trace,
         cc_ratio_pad       = cc_ratio_pad,
         signal_pairs       = _tx_signal_pairs_from_cfg(cfg),
+        predriver_r_ohm    = getattr(cfg.channel_hidden, 'predriver_r_ohm', 0.0),
     )
     _write(tx_only_dir, "txip.scs", scs_text)
 
@@ -1219,6 +1241,7 @@ def gen_tx_channel_run(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
         cc_ratio_trace      = cc_ratio_trace,
         cc_ratio_pad        = cc_ratio_pad,
         signal_pairs        = _tx_signal_pairs_from_cfg(cfg),
+        predriver_r_ohm     = getattr(cfg.channel_hidden, 'predriver_r_ohm', 0.0),
     )
     _write(tx_channel_dir, "txip.scs", scs_text)
 
@@ -1462,6 +1485,7 @@ def gen_netlist(cfg, ch_result, eq_result, run_dir: str,
         cc_ratio_trace     = cc_ratio_trace,
         cc_ratio_pad       = cc_ratio_pad,
         signal_pairs       = tx_sp,
+        predriver_r_ohm    = getattr(cfg.channel_hidden, 'predriver_r_ohm', 0.0),
     )
     _write(tx_dir, "txip.scs", scs_text)
 

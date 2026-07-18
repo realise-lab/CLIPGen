@@ -891,7 +891,7 @@ def run_co_opt(
     l_um            = tx_obj.l_um
     w_max           = tx_obj.w_max_um
     vdd             = cfg.process.vdd
-    alpha           = 0.5
+    alpha           = getattr(cfg.link, "alpha", 0.5)
 
     if max_latency_ui > 0:
         max_latency_ns = max_latency_ui * ui_ns
@@ -1239,6 +1239,7 @@ def run_co_opt(
             m = _match_pair_from_tables(
                 tx_lut, rx_lut,
                 max_latency_ns=max_latency_ns,
+                alpha=alpha,
                 vdd=vdd,
             )
             if m is not None:

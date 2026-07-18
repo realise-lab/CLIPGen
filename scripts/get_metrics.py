@@ -92,7 +92,7 @@ class LinkMetrics:
             f"  Delay RR/FF      : {self.rx_delay_rr_avg_ns*1000:.2f} / {self.rx_delay_ff_avg_ns*1000:.2f} ps",
             f"  Slew  RR/FF      : {self.rx_slew_rr_avg_ns*1000:.2f} / {self.rx_slew_ff_avg_ns*1000:.2f} ps",
             f"  Sw energy R/F    : {self.rx_sw_rise_avg_pJ:.4f} / {self.rx_sw_fall_avg_pJ:.4f} pJ",
-            "  -- Energy per bit (alpha=0.5) --",
+            f"  -- Energy per bit (alpha={self.alpha:g}) --",
             f"  TX device        : {self.E_tx_pJ_per_bit:.4f} pJ/bit",
             f"  Channel          : {self.E_channel_pJ_per_bit:.4f} pJ/bit",
             f"  RX bump+pad+ESD  : {self.E_rxpad_bump_pJ_per_bit:.4f} pJ/bit",
@@ -530,8 +530,13 @@ def extract(cfg, ch_result, eq_result, term_result, tx_result, run_dir: str) -> 
             tx_ch_ds = os.path.join(tx_channel_dir, "DATASHEET", "txip.txt")
             tx_channel_data = _parse_tx_datasheet(tx_ch_ds, warnings)
 
+    # Activity factor: probability of a data transition per bit.
+    # 0.5 = random data; 1.0 = worst-case toggling (0101... pattern).
+    alpha = getattr(cfg.link, "alpha", 0.5)
+
     energy = _compute_energy(tx, rx, ch_result, term_result, cfg,
                              channel_rc_integrated=channel_rc_integrated,
+                             alpha=alpha,
                              rx_cap_in_pF=rx_cap_in_pF,
                              tx_only=tx_only_data,
                              tx_channel=tx_channel_data)
@@ -545,8 +550,6 @@ def extract(cfg, ch_result, eq_result, term_result, tx_result, run_dir: str) -> 
     E_clock = clk.E_clock_total_pJ
     clock_power_total_mW = cfg.link.lane_count * E_clock * cfg.link.data_rate_Gbps
     E_total_with_clock   = E_data + E_clock
-
-    alpha = 0.5
 
     tx_delay_rr = tx.get("tx_delay_rr_avg_ns", 0.0)
     tx_delay_ff = tx.get("tx_delay_ff_avg_ns", 0.0)

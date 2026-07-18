@@ -404,8 +404,11 @@ def _build_macro(
     sig_pins  : core-side pins, small rects on signal_layer at y=0.
     bump_pads : bump landing pads, pad_diam × pad_diam rects on pad_layer,
                 centred at (cx, cy).  USE is SIGNAL / POWER / GROUND.
-    A full-area OBS is emitted on every routing layer; declared PIN rects cut
-    access windows through it (standard hard-macro abstraction).
+    A full-area OBS is emitted on every routing layer EXCEPT an access notch
+    along the bottom edge on the signal layer and the layer above it: OBS
+    does NOT cut pin access windows (a same-layer blockage over a PIN makes
+    every router connection DRC against the macro), so the band holding the
+    core-side pins must stay clear for the landing wire + via enclosure.
     """
     pad_half = pad_diam / 2.0
     pin_w, pin_h = _compute_pin_dims(bump_pitch)
@@ -432,11 +435,18 @@ def _build_macro(
                           cx - pad_half, cy - pad_half,
                           cx + pad_half, cy + pad_half))
 
-    # ---- obstructions: full area on every routing layer ----
+    # ---- obstructions: full area, with a pin-access notch at the bottom ----
+    notch = (pin_h + 0.5) if sig_pins else 0.0
+    try:
+        k = obs_layers.index(signal_layer)
+        notched = set(obs_layers[k:k + 2])   # pin layer + the via-landing layer
+    except ValueError:
+        notched = {signal_layer}
     L.append(f"  OBS")
     for layer in obs_layers:
+        y0 = notch if layer in notched else 0.0
         L.append(f"    LAYER {layer} ;")
-        L.append(f"      RECT 0.000 0.000 {_f(width_um)} {_f(height_um)} ;")
+        L.append(f"      RECT 0.000 {_f(y0)} {_f(width_um)} {_f(height_um)} ;")
     L.append(f"  END")
     L.append("")
     L.append(f"END {macro_name}")

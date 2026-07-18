@@ -1,8 +1,9 @@
 """
 termination.py — termination decision and energy model.
 
-Decides whether RX termination is needed, selects a graduated termination
-level, and computes the power/energy overhead.
+Selects a graduated termination level — from the reach ratio when
+cfg.termination.term_level is "auto", otherwise the level the config pins —
+and computes the power/energy overhead.
 
 Public API (called by main.py):
     get_termination(cfg, ch_result)
@@ -61,14 +62,18 @@ class TerminationResult:
     r_rx_ohm:            float
     ac_coupled:          bool
 
+    # Provenance of the level choice
+    level_forced:        bool = False   # True = pinned by config, False = from reach
+
     def report(self) -> str:
+        origin = "forced by config" if self.level_forced else "auto from reach"
         if self.use_termination:
             decision = f"TERMINATED — Level {self.term_level} ({self.term_level_label})"
         else:
-            decision = "UNTERMINATED — Level 0 (none)"
+            decision = f"UNTERMINATED — Level {self.term_level} ({self.term_level_label})"
         lines = [
             "=== Termination ===",
-            f"  Decision         : {decision}",
+            f"  Decision         : {decision}  [{origin}]",
             f"  Max reach (unterm): {self.max_reach_unterm_mm:.1f} mm",
             f"  Max reach (term)  : {self.max_reach_term_mm:.1f} mm",
             f"  Reach ratio       : {self.reach_ratio:.2f}x",
@@ -202,37 +207,47 @@ def get_termination(cfg, ch_result) -> TerminationResult:
     if term_levels is None:
         term_levels = DEFAULT_TERM_LEVELS
 
-    term_level = 0
-    term_label = "none"
-    r_scale = 0.0
-    c_scale = 0.0
+    requested = getattr(term, "term_level", "auto")
+    forced    = requested != "auto"
 
-    for idx, (max_ratio, rs, cs, label) in enumerate(term_levels):
-        if max_ratio == 0:
-            # Catch-all: highest level
-            term_level = idx
-            term_label = label
-            r_scale = rs
-            c_scale = cs
-            break
-        if reach_ratio <= max_ratio:
-            term_level = idx
-            term_label = label
-            r_scale = rs
-            c_scale = cs
-            break
+    if forced:
+        # User pinned a tier: take it verbatim, whatever the reach ratio says.
+        match = [(idx, rs, cs, label)
+                 for idx, (_, rs, cs, label) in enumerate(term_levels)
+                 if label == requested]
+        if not match:
+            raise ValueError(
+                f"termination.term_level = '{requested}' is not in the level table "
+                f"(labels: {[lv[3] for lv in term_levels]}).")
+        term_level, r_scale, c_scale, term_label = match[0]
     else:
-        term_level = len(term_levels) - 1
-        term_label = term_levels[-1][3]
-        r_scale = term_levels[-1][1]
-        c_scale = term_levels[-1][2]
+        term_level = 0
+        term_label = "none"
+        r_scale = 0.0
+        c_scale = 0.0
 
-    # Apply user override: "auto" = reach-based decision, True = always, False = never
-    _enabled = term.enabled
-    if _enabled == "auto":
-        use_term = r_scale > 0.0
-    else:
-        use_term = bool(_enabled)
+        for idx, (max_ratio, rs, cs, label) in enumerate(term_levels):
+            if max_ratio == 0:
+                # Catch-all: highest level
+                term_level = idx
+                term_label = label
+                r_scale = rs
+                c_scale = cs
+                break
+            if reach_ratio <= max_ratio:
+                term_level = idx
+                term_label = label
+                r_scale = rs
+                c_scale = cs
+                break
+        else:
+            term_level = len(term_levels) - 1
+            term_label = term_levels[-1][3]
+            r_scale = term_levels[-1][1]
+            c_scale = term_levels[-1][2]
+
+    # The level's own r_scale decides: level "none" is the only zero-R tier.
+    use_term = r_scale > 0.0
 
     # Compute actual termination component values used by the netlist.
     # rx.py patches r_term_ohm (RT) + r_bias_*_ohm into the rx subckt in
@@ -264,4 +279,5 @@ def get_termination(cfg, ch_result) -> TerminationResult:
         r_tx_ohm             = hid.r_tx_ohm,
         r_rx_ohm             = hid.r_rx_ohm,
         ac_coupled           = hid.ac_coupled,
+        level_forced         = forced,
     )

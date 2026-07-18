@@ -30,8 +30,8 @@ class RxNetlistResult:
     use_termination:  bool
     r_rx_ohm:         float
     c_ac_pF:          float        # AC coupling cap value used (pF) — 0 for Thevenin
-    r_bias_hi_ohm:    float = 1e6  # Thevenin bias resistor to VDD (Ohm)
-    r_bias_lo_ohm:    float = 1e6  # Thevenin bias resistor to VSS (Ohm)
+    r_bias_hi_ohm:    float = 1e6  # vterm DC bias resistor to VDD (Ohm)
+    r_bias_lo_ohm:    float = 1e6  # vterm DC bias resistor to VSS (Ohm)
     w_preamp_n_um:    float = 0.0
     w_preamp_p_um:    float = 0.0
     w_buf_n_um:       float = 0.0
@@ -1110,7 +1110,7 @@ def _measure_rx_input_cap_spice(
         nmos_inst = f'xnm1 out pad 0 0 {nmos_name} w={w_n_um}u l={l_um}u{nf_tok}'
         pmos_inst = f'xpm1 out pad VDD VDD {pmos_name} w={w_p_um}u l={l_um}u{nf_tok}'
 
-    # Termination network: Thevenin split with VTERM mid-rail, matching rxip.scs
+    # Termination network: Thevenin with VTERM mid-rail, matching rxip.scs.
     if use_termination:
         term_net = (
             f'R_bias_hi vterm VDD {r_bias_hi_ohm}\n'

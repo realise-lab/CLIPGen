@@ -103,6 +103,7 @@ class LinkConfig:
     bump_pitch_um: float
     data_rate_Gbps: float
     lane_count: int
+    alpha: float = 0.5   # activity factor: 0.5 = random data, 1.0 = worst-case toggling
 
 
 @dataclass
@@ -156,12 +157,13 @@ class ChannelHiddenConfig:
     esd_organic_fF: float
     esd_levels: list = None  # [[max_reach_mm, multiplier, label], ...] for graduated ESD protection
     ucie_pad_cap_table: list = None  # [[max_data_rate_GTs, cap_fF], ...] for 'ucie' pad_cap_mode
+    predriver_r_ohm: float = 0.0  # fixed TX predriver series R (ohm); 0 = not modeled (default)
 
 
 @dataclass
 class EqualizationConfig:
     """User-facing equalization parameters."""
-    enabled:           bool
+    eq_level:          str     # "auto" = pick by Nyquist loss; else a level label
     loss_threshold_dB: float = 3.0
 
 
@@ -175,7 +177,7 @@ class EqualizationHiddenConfig:
 @dataclass
 class TerminationConfig:
     """User-facing termination parameters."""
-    enabled: object = "auto"   # "auto" = decide by reach; True = always; False = never
+    term_level: str = "auto"   # "auto" = pick by reach ratio; else a level label
 
 
 @dataclass
@@ -252,6 +254,19 @@ class TxSizingConfig:
 
 
 @dataclass
+class TxFixedSizingConfig:
+    """User-pinned TX inverter chain — skips co_opt/tx_sizing search entirely.
+    Only takes effect when co_opt is disabled (or fails to find a feasible
+    point). Chain widths are the same geometric-scaling model co_opt uses:
+    w_n_i = w_n_min * stage_ratio**i, w_p_i = w_n_i * beta_ratio, for
+    i in [0, num_stages)."""
+    enabled: bool
+    num_stages: int
+    stage_ratio: float
+    beta_ratio: float
+
+
+@dataclass
 class LayoutConfig:
     """Optional physical layout knobs (bump map)."""
     bump_map_enabled: bool = False
@@ -313,8 +328,9 @@ class Config:
     liberate: LiberateConfig
     output: OutputConfig
     sweep: SweepConfig
-    rx_sizing:   Optional[RxSizingConfig]   = None
-    tx_sizing:   Optional[TxSizingConfig]   = None
+    rx_sizing:       Optional[RxSizingConfig]      = None
+    tx_sizing:       Optional[TxSizingConfig]       = None
+    tx_fixed_sizing: Optional[TxFixedSizingConfig]  = None
     co_opt:      Optional[CoOptConfig]      = None
     layout:      Optional[LayoutConfig]     = None
     area_hidden: Optional[AreaHiddenConfig] = None
@@ -409,6 +425,49 @@ def _load_raw(path: str, pdk_override: str = None, is_entry: bool = True) -> dic
     return _deep_merge(merged, raw)
 
 
+def _resolve_level(section: str, sec_raw: dict, key: str, levels: list,
+                   legacy_keys: tuple = ("enabled",)) -> str:
+    """
+    Resolve a user-facing graduated-level selector to "auto" or a level label.
+
+    *levels* is the (hidden-config or default) level table; each entry carries
+    its label last, so the accepted labels are always in sync with the table
+    that will consume the choice.
+
+    Legacy boolean/`enabled` spellings still parse (True -> "auto",
+    False -> "none") but warn.  An unrecognised value is a hard error: the old
+    code silently fell through to "no level applied", which read as the feature
+    being off despite the config asking for it.
+    """
+    labels = [str(lv[-1]) for lv in levels]
+    choices = ["auto"] + labels
+
+    raw_val = None
+    if key in sec_raw:
+        raw_val = sec_raw[key]
+    else:
+        for lk in legacy_keys:
+            if lk in sec_raw:
+                raw_val = sec_raw[lk]
+                print(f"  [config] WARNING: '{section}.{lk}' is deprecated — "
+                      f"use '{section}.{key}': one of {choices}.")
+                break
+
+    if raw_val is None:
+        return "auto"
+    if raw_val is True:
+        return "auto"
+    if raw_val is False:
+        return "none"
+    if isinstance(raw_val, str) and raw_val.lower() in choices:
+        return raw_val.lower()
+
+    raise ValueError(
+        f"{section}.{key} = {raw_val!r} is not a valid level. "
+        f"Choose one of: {choices}  ('auto' picks the level from the channel; "
+        f"any other value forces that level).")
+
+
 def load_config(config_path: str, pdk_config: str = None) -> Config:
     # The entry config is the top-level config.json, which selects a PDK via its
     # "pdk" pointer. *pdk_config*, when given, overrides that pointer (used for the
@@ -473,6 +532,7 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
         esd_organic_fF             = hid_raw["esd_organic_fF"],
         esd_levels                 = [list(row) for row in hid_raw["esd_levels"]] if "esd_levels" in hid_raw else None,
         ucie_pad_cap_table         = [list(row) for row in hid_raw["ucie_pad_cap_table"]] if "ucie_pad_cap_table" in hid_raw else None,
+        predriver_r_ohm            = hid_raw.get("predriver_r_ohm", 0.0),
     )
 
     th_raw = raw["termination_hidden"]
@@ -527,6 +587,17 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
             enabled          = True,
             rise_fall_pct_ui = _tx_h.get("rise_fall_pct_ui", _tx_s.get("rise_fall_pct_ui", 0.35)),
             max_iterations   = _tx_h.get("max_iterations",   _tx_s.get("max_iterations",   20)),
+        )
+
+    # TX fixed (user-pinned) inverter chain — only used when co_opt is off
+    _tx_fs = raw.get("tx_fixed_sizing", {})
+    tx_fixed_sizing_cfg = None
+    if _tx_fs.get("enabled", False):
+        tx_fixed_sizing_cfg = TxFixedSizingConfig(
+            enabled     = True,
+            num_stages  = int(_tx_fs["num_stages"]),
+            stage_ratio = float(_tx_fs["stage_ratio"]),
+            beta_ratio  = float(_tx_fs["beta_ratio"]),
         )
 
     # Co-optimisation config — optional
@@ -653,14 +724,18 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
         channel             = channel_cfg,
         channel_hidden      = channel_hidden,
         equalization        = EqualizationConfig(
-                                enabled           = raw["equalization"].get("enabled",
-                                                    raw["equalization"].get("passive_eq_enabled", True)),
+                                eq_level          = _resolve_level(
+                                                    "equalization", raw["equalization"], "eq_level",
+                                                    eq_hidden.eq_levels or equalization.DEFAULT_EQ_LEVELS,
+                                                    legacy_keys=("enabled", "passive_eq_enabled")),
                                 loss_threshold_dB = raw.get("equalization_hidden", {}).get("loss_threshold_dB",
                                                     raw["equalization"].get("loss_threshold_dB", 3.0)),
                             ),
         equalization_hidden = eq_hidden,
         termination         = TerminationConfig(
-                                enabled = raw.get("termination", {}).get("enabled", "auto"),
+                                term_level = _resolve_level(
+                                             "termination", raw.get("termination", {}), "term_level",
+                                             term_hidden.term_levels or termination.DEFAULT_TERM_LEVELS),
                             ),
         termination_hidden  = term_hidden,
         rx                  = rx_cfg,
@@ -669,6 +744,7 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
         sweep               = SweepConfig(**raw["sweep"]),
         rx_sizing           = rx_sizing_cfg,
         tx_sizing           = tx_sizing_cfg,
+        tx_fixed_sizing     = tx_fixed_sizing_cfg,
         co_opt              = co_opt_cfg,
         layout              = layout_cfg,
         area_hidden         = area_hidden_cfg,
@@ -813,10 +889,9 @@ def print_config_summary(cfg: Config, run_dir: str) -> None:
     print(f"  Termination : {'AC-coupled' if cfg.termination_hidden.ac_coupled else 'DC'}  "
           f"swing={cfg.process.vdd}V  "
           f"R_TX={cfg.termination_hidden.r_tx_ohm}Ω  R_RX={cfg.termination_hidden.r_rx_ohm}Ω  "
-          f"(graduated levels)")
-    print(f"  Equalization: {'enabled' if cfg.equalization.enabled else 'disabled'}  "
-          f"threshold={cfg.equalization.loss_threshold_dB} dB  "
-          f"(graduated levels)")
+          f"term_level={cfg.termination.term_level}")
+    print(f"  Equalization: eq_level={cfg.equalization.eq_level}  "
+          f"threshold={cfg.equalization.loss_threshold_dB} dB")
     print(sep)
 
 
@@ -1121,10 +1196,40 @@ def run_single(cfg: Config, run_dir: str) -> None:
                              selection=_pareto_selection)
     else:
         # No co-opt or exploration failed — single point, default sizing
-        print("  Generating full collateral with default config sizing...")
+        # (or a user-pinned fixed TX chain, if tx_fixed_sizing is enabled)
         cfg_liberate = copy.deepcopy(cfg)
+
+        tx_sizing_override = None
+        if cfg.tx_fixed_sizing is not None and cfg.tx_fixed_sizing.enabled:
+            from tx_sizing import TxSizingCandidate, TxSizingResult, _compute_inverter_sizes
+            fs = cfg.tx_fixed_sizing
+            sizes = _compute_inverter_sizes(
+                cfg.transistor.w_n_um, cfg.transistor.w_p_um,
+                fs.num_stages, fs.beta_ratio, fs.stage_ratio,
+            )
+            print(f"  Generating full collateral with fixed TX sizing "
+                  f"(N={fs.num_stages}, stage_ratio={fs.stage_ratio:.2f}, "
+                  f"beta_ratio={fs.beta_ratio:.2f})...")
+            tx_sizing_override = TxSizingResult(
+                chosen=TxSizingCandidate(
+                    num_stages     = fs.num_stages,
+                    beta_ratio     = fs.beta_ratio,
+                    stage_ratio    = fs.stage_ratio,
+                    inverter_sizes = sizes,
+                    sim_success    = True,
+                ),
+                all_candidates = [],
+                target_rise_ns = 0,
+                target_fall_ns = 0,
+                target_met     = True,
+                message        = "",
+            )
+        else:
+            print("  Generating full collateral with default config sizing...")
+
         tx_result, rx_result, metrics, link_dir = _generate_point_collateral(
             cfg_liberate, ch_result, eq_result, term_result, run_dir,
+            tx_sizing_override=tx_sizing_override,
         )
 
         if cfg.output.save_metrics_csv:
