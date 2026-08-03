@@ -359,6 +359,53 @@ def _parse_lib_transitions(lib_path: str, prefix: str, warnings: list) -> dict:
     return result
 
 
+def _extract_from_lib_charlib(lib_path: str, prefix: str, warnings: list) -> dict:
+    """
+    Extract all metrics from a CharLib Liberty .lib file.
+
+    prefix : "tx" or "rx" — used as the key prefix.
+    Returns a dict with the same keys as _parse_tx_datasheet / _parse_rx_datasheet.
+    All metrics come from the .lib; there is no DATASHEET for CharLib runs.
+    """
+    result = {}
+    if not os.path.exists(lib_path):
+        warnings.append(f"{prefix.upper()}: .lib file not found: {lib_path}")
+        return result
+
+    try:
+        timing = lib_parser.parse_lib_timing(lib_path)
+        result[f"{prefix}_delay_rr_avg_ns"] = timing.get("avg_cell_rise_ns",        0.0)
+        result[f"{prefix}_delay_ff_avg_ns"] = timing.get("avg_cell_fall_ns",        0.0)
+        result[f"{prefix}_slew_rr_avg_ns"]  = timing.get("avg_rise_transition_ns",  0.0)
+        result[f"{prefix}_slew_ff_avg_ns"]  = timing.get("avg_fall_transition_ns",  0.0)
+    except Exception as e:
+        warnings.append(f"{prefix.upper()}: failed to parse .lib timing: {e}")
+
+    try:
+        power = lib_parser.parse_lib_power(lib_path)
+        rise_vals = [v for arc in power.get("rise_power", [])
+                     for row in arc.get("values", []) for v in row]
+        fall_vals = [v for arc in power.get("fall_power", [])
+                     for row in arc.get("values", []) for v in row]
+        if rise_vals:
+            result[f"{prefix}_sw_rise_avg_pJ"] = _avg(rise_vals)
+        else:
+            warnings.append(f"{prefix.upper()}: rise_power not found in .lib")
+        if fall_vals:
+            result[f"{prefix}_sw_fall_avg_pJ"] = _avg(fall_vals)
+        else:
+            warnings.append(f"{prefix.upper()}: fall_power not found in .lib")
+    except Exception as e:
+        warnings.append(f"{prefix.upper()}: failed to parse .lib power: {e}")
+
+    try:
+        result[f"{prefix}_leak_avg_nW"] = lib_parser.parse_cell_leakage_power(lib_path)
+    except Exception as e:
+        warnings.append(f"{prefix.upper()}: failed to parse .lib leakage: {e}")
+
+    return result
+
+
 def _parse_rx_lib_delay_min(lib_path: str, warnings: list) -> dict:
     """
     Extract RX delay at minimum input slew and minimum output load (index [0][0])
@@ -480,19 +527,27 @@ def extract(cfg, ch_result, eq_result, term_result, tx_result, run_dir: str) -> 
     warnings = []
 
     channel_rc_integrated = getattr(tx_result, 'channel_rc_integrated', False)
+    use_charlib = getattr(tx_result, 'backend', 'liberate') == "charlib"
 
     tx_ds_path = os.path.join(run_dir, "tx", "DATASHEET", "txip.txt")
     rx_ds_path = os.path.join(run_dir, "rx", "DATASHEET", "rxip.txt")
 
-    tx = _parse_tx_datasheet(tx_ds_path, warnings)
-    rx = _parse_rx_datasheet(rx_ds_path, warnings)
-
-    # --- Fill in transition times from .lib files ---
-    # The text datasheet typically omits output transition tables. The .lib
-    # file always contains rise_transition / fall_transition data.
     tx_lib_path = os.path.join(run_dir, "tx", "LIBRARY", "txip_nldm.lib")
     rx_lib_path = os.path.join(run_dir, "rx", "LIBRARY", "rxip_nldm.lib")
 
+    rx = _extract_from_lib_charlib(rx_lib_path, "rx", warnings) if use_charlib \
+        else _parse_rx_datasheet(rx_ds_path, warnings)
+
+    # `tx` always comes from the main run's "tx/" directory — the most-complete
+    # result available (full topology, channel+RX-bump/pad, when
+    # channel_rc_integrated; no-channel otherwise), mirroring the Liberate
+    # path's tx_ds_path exactly. The tx_only/tx_channel 3-tier breakdown below
+    # is a separate, additional decomposition read from their own directories.
+    tx = _extract_from_lib_charlib(tx_lib_path, "tx", warnings) if use_charlib \
+        else _parse_tx_datasheet(tx_ds_path, warnings)
+
+    # --- Fill in transition times from .lib files (Liberate only; CharLib path already
+    # populated via _extract_from_lib_charlib above) ---
     if tx.get("tx_slew_rr_avg_ns", 0.0) == 0.0:
         tx_lib_trans = _parse_lib_transitions(tx_lib_path, "tx", warnings)
         tx.update(tx_lib_trans)
@@ -510,25 +565,35 @@ def extract(cfg, ch_result, eq_result, term_result, tx_result, run_dir: str) -> 
         rx.update(rx_lib_delay)
 
     # When channel RC is embedded in the TX netlist, tx_result.load_pF is the
-    # RX device input capacitance used as the TX Liberate external load.  The
-    # energy to charge that cap is embedded in E_tx and is re-attributed to E_rx
-    # inside _compute_energy so that E_rx reflects all RX-side dissipation.
+    # RX device input capacitance used as the external CharLib/Liberate load.
+    # The energy to charge that cap is embedded in E_tx and is re-attributed to
+    # E_rx inside _compute_energy so that E_rx reflects all RX-side dissipation.
     rx_cap_in_pF = 0.0
     if channel_rc_integrated:
         rx_cap_in_pF = getattr(tx_result, 'load_pF', 0.0)
 
-    # Parse tx_only and tx_channel datasheets for 3-tier energy breakdown
+    # 3-tier breakdown: tx_only (no channel) and tx_channel (channel, no RX
+    # bump/pad) comparison runs, gated on channel_rc_integrated exactly like
+    # the run functions in tx.py that produce them. CharLib reads its own
+    # tx_only/tx_channel .lib files directly; Liberate parses DATASHEET files
+    # from the directories tx_result.tx_only_dir/tx_channel_dir point to.
     tx_only_data    = None
     tx_channel_data = None
     if channel_rc_integrated:
-        tx_only_dir    = getattr(tx_result, 'tx_only_dir',    None)
-        tx_channel_dir = getattr(tx_result, 'tx_channel_dir', None)
-        if tx_only_dir:
-            tx_only_ds = os.path.join(tx_only_dir, "DATASHEET", "txip.txt")
-            tx_only_data = _parse_tx_datasheet(tx_only_ds, warnings)
-        if tx_channel_dir:
-            tx_ch_ds = os.path.join(tx_channel_dir, "DATASHEET", "txip.txt")
-            tx_channel_data = _parse_tx_datasheet(tx_ch_ds, warnings)
+        if use_charlib:
+            tx_only_lib = os.path.join(run_dir, "tx_only",   "LIBRARY", "txip_only_nldm.lib")
+            tx_ch_lib   = os.path.join(run_dir, "tx_channel", "LIBRARY", "txip_ch_nldm.lib")
+            tx_only_data    = _extract_from_lib_charlib(tx_only_lib, "tx", warnings)
+            tx_channel_data = _extract_from_lib_charlib(tx_ch_lib,   "tx", warnings)
+        else:
+            tx_only_dir    = getattr(tx_result, 'tx_only_dir',    None)
+            tx_channel_dir = getattr(tx_result, 'tx_channel_dir', None)
+            if tx_only_dir:
+                tx_only_ds = os.path.join(tx_only_dir, "DATASHEET", "txip.txt")
+                tx_only_data = _parse_tx_datasheet(tx_only_ds, warnings)
+            if tx_channel_dir:
+                tx_ch_ds = os.path.join(tx_channel_dir, "DATASHEET", "txip.txt")
+                tx_channel_data = _parse_tx_datasheet(tx_ch_ds, warnings)
 
     energy = _compute_energy(tx, rx, ch_result, term_result, cfg,
                              channel_rc_integrated=channel_rc_integrated,
