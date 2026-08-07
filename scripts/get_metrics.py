@@ -359,15 +359,31 @@ def _parse_lib_transitions(lib_path: str, prefix: str, warnings: list) -> dict:
     return result
 
 
-def _parse_rx_lib_delay_min(lib_path: str, warnings: list) -> dict:
+def resolve_rx_load_pF(lib_cfg) -> float:
     """
-    Extract RX delay at minimum input slew and minimum output load (index [0][0])
-    from the Liberty .lib file.
+    Output load the RX is graded against: liberate.co_opt_rx_load_pF, or the
+    mid element of output_loads_pF when unset.
 
-    This selects the cell_rise[0][0] and cell_fall[0][0] values, corresponding
-    to the smallest input slew (index_1[0]) and smallest load cap (index_2[0]).
-    For RX, this represents the typical operating point: the RX sees a known
-    input slew from the TX/channel and drives a small internal logic load.
+    Shared by co_opt (which characterises the RX at this single load) and by
+    the Stage-5 metrics below, so the search and the report use one scale.
+    """
+    v = getattr(lib_cfg, "co_opt_rx_load_pF", None)
+    if v is not None:
+        return float(v)
+    loads = list(getattr(lib_cfg, "output_loads_pF", []) or [])
+    if not loads:
+        return 0.0
+    return float(loads[len(loads) // 2])
+
+
+def _parse_rx_lib_delay_min(lib_path: str, warnings: list,
+                            target_load_pF: Optional[float] = None) -> dict:
+    """
+    Extract RX delay at the minimum input slew and the graded output load.
+
+    Rows are index_1[0] (smallest input slew).  The column is the index_2 entry
+    nearest *target_load_pF*; when that is None the first column is used, which
+    is an unloaded output and understates the cost of a weak RX buffer.
 
     The result is averaged across all timing arcs (PAD_0->OUT_0, PAD_1->OUT_1, ...).
 
@@ -383,26 +399,25 @@ def _parse_rx_lib_delay_min(lib_path: str, warnings: list) -> dict:
     try:
         data = lib_parser.parse_lib_timing(lib_path)
 
-        # cell_rise [0][0] across all arcs → RX rise-rise delay
-        rise_vals = []
-        for arc in data.get("cell_rise", []):
-            vals = arc.get("values", [])
-            if vals and vals[0]:
-                rise_vals.append(vals[0][0])
-        if rise_vals:
-            result["rx_delay_rr_avg_ns"] = sum(rise_vals) / len(rise_vals)
+        def _col(arc) -> int:
+            idx2 = arc.get("index_2") or []
+            if target_load_pF is None or not idx2:
+                return 0
+            return min(range(len(idx2)), key=lambda j: abs(idx2[j] - target_load_pF))
 
-        # cell_fall [0][0] across all arcs → RX fall-fall delay
-        fall_vals = []
-        for arc in data.get("cell_fall", []):
-            vals = arc.get("values", [])
-            if vals and vals[0]:
-                fall_vals.append(vals[0][0])
-        if fall_vals:
-            result["rx_delay_ff_avg_ns"] = sum(fall_vals) / len(fall_vals)
+        for group, key in (("cell_rise", "rx_delay_rr_avg_ns"),
+                           ("cell_fall", "rx_delay_ff_avg_ns")):
+            vals = []
+            for arc in data.get(group, []):
+                rows = arc.get("values", [])
+                if rows and rows[0]:
+                    j = min(_col(arc), len(rows[0]) - 1)
+                    vals.append(rows[0][j])
+            if vals:
+                result[key] = sum(vals) / len(vals)
 
     except Exception as e:
-        warnings.append(f"RX: failed to parse .lib delay at [0][0]: {e}")
+        warnings.append(f"RX: failed to parse .lib delay: {e}")
 
     return result
 
@@ -412,7 +427,9 @@ def _compute_energy(tx, rx, ch_result, term_result, cfg,
                     rx_cap_in_pF: float = 0.0,
                     tx_only=None, tx_channel=None):
     vdd          = cfg.process.vdd
-    C_ch_fF      = ch_result.total_shunt_C_fF
+    # Full channel: the analytical E_channel branch below stands in for a netlist
+    # that carries both dies' pad/bump/ESD.
+    C_ch_fF      = ch_result.total_shunt_C_full_fF
 
     tx_rise = tx.get("tx_sw_rise_avg_pJ", 0.0)
     tx_fall = tx.get("tx_sw_fall_avg_pJ", 0.0)
@@ -501,11 +518,12 @@ def extract(cfg, ch_result, eq_result, term_result, tx_result, run_dir: str) -> 
         rx_lib_trans = _parse_lib_transitions(rx_lib_path, "rx", warnings)
         rx.update(rx_lib_trans)
 
-    # --- Override RX delay with .lib [0][0] (min input slew, min load cap) ---
-    # The datasheet averages across all slew/load combos.  For RX, the
-    # relevant operating point is minimum input slew (driven by TX/channel)
-    # and minimum output load (small internal logic fanout).
-    rx_lib_delay = _parse_rx_lib_delay_min(rx_lib_path, warnings)
+    # --- Override RX delay with the .lib value at the graded operating point ---
+    # The datasheet averages across all slew/load combos.  Take the minimum
+    # input slew (driven by TX/channel) at the same output load co_opt grades
+    # against, so the search and this report use one scale.
+    rx_lib_delay = _parse_rx_lib_delay_min(
+        rx_lib_path, warnings, target_load_pF=resolve_rx_load_pF(cfg.liberate))
     if rx_lib_delay:
         rx.update(rx_lib_delay)
 

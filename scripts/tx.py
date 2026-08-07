@@ -442,7 +442,8 @@ def _gen_model_sp(lib_path: str, lib_corner: str,
 
 def _gen_txip_wrapper_scs(lane_count: int,
                           use_coupling_cap: bool = False,
-                          signal_pairs: Optional[list] = None) -> str:
+                          signal_pairs: Optional[list] = None,
+                          cc_weight_lumped: Optional[float] = None) -> str:
     """
     Generate '.subckt txip ... .ends txip' for lane_count TX lanes.
 
@@ -508,20 +509,40 @@ def _gen_txip_wrapper_scs(lane_count: int,
 
     # ---- Build coupling pair list ----
     # Each entry: (lane_i, lane_j, scale_factor)
-    # scale_factor = 1/dist for bump-map pairs, 1.0 for sequential fallback
-    _SHIELD_SUPPRESSION = 0.1
+    import area as _area
     cc_pairs = []
     if use_coupling_cap and lane_count >= 2:
         if signal_pairs is not None:
             for sp in signal_pairs:
-                scale = (1.0 / sp.dist_pitches) if sp.dist_pitches > 0 else 1.0
-                if sp.shielded:
-                    scale *= _SHIELD_SUPPRESSION
-                cc_pairs.append((sp.lane_i, sp.lane_j, scale))
+                cc_pairs.append((sp.lane_i, sp.lane_j, _area.signal_pair_weight(sp)))
         else:
             # Sequential fallback (no bump map)
             for i in range(lane_count - 1):
                 cc_pairs.append((i, i + 1, 1.0))
+
+    # Single-lane co_opt: no neighbour exists, so the coupling caps are lumped
+    # to VSS at the mean per-lane weight.  Aggressors are quiescent during an
+    # arc, so a grounded cap is a good stand-in (measured +0.38% delay).
+    if lane_count == 1 and use_coupling_cap and cc_weight_lumped:
+        lines.append("")
+        lines.append(
+            f"* Inter-lane coupling lumped to VSS at mean weight {cc_weight_lumped:.4f}"
+        )
+        for prefix, nsfx, c_param, r_param in (
+            ("Cc_ipad_tx", "ipad_tx", "C_pad_ipos_tx_fF", "cc_ratio_pad"),
+            ("Cc_tr_near", "tr0",     "C_tr_near_fF",     "cc_ratio_trace"),
+            ("Cc_tr1",     "tr1",     "C_tr1_fF",         "cc_ratio_trace"),
+            ("Cc_tr2",     "tr2",     "C_tr2_fF",         "cc_ratio_trace"),
+            ("Cc_tr_far",  "tr3",     "C_tr_far_fF",      "cc_ratio_trace"),
+            ("Cc_rxbump",  "rxbump",  "C_pad_ipos_fF",    "cc_ratio_pad"),
+        ):
+            lines.append(
+                f"{prefix}_0_gnd v0_{nsfx} VSS "
+                f"'channel_rc==1 ? {cc_weight_lumped:.4f}*{r_param}*{c_param}*1e-15 : 1e-30'"
+            )
+        lines.append("")
+        lines.append(".ends txip")
+        return "\n".join(lines) + "\n"
 
     # ---- Inter-lane coupling capacitance ----
     if lane_count >= 2:
@@ -538,7 +559,7 @@ def _gen_txip_wrapper_scs(lane_count: int,
                 )
                 lines.append(
                     "*   Coupling scaled by 1/distance; shielded pairs "
-                    f"suppressed to {_SHIELD_SUPPRESSION}x."
+                    f"suppressed to {_area.SHIELD_SUPPRESSION}x."
                 )
             else:
                 lines.append(
@@ -671,6 +692,7 @@ def _gen_txip_scs(
     cc_ratio_pad:      float = 0.2,
     signal_pairs:      Optional[list] = None,
     predriver_r_ohm:   float = 0.0,
+    cc_weight_lumped:  Optional[float] = None,
 ) -> str:
     """
     Return the full txip.scs SPICE text.
@@ -817,7 +839,8 @@ def _gen_txip_scs(
             )
 
     wrapper = _gen_txip_wrapper_scs(lane_count, use_coupling_cap=use_coupling_cap,
-                                    signal_pairs=signal_pairs)
+                                    signal_pairs=signal_pairs,
+                                    cc_weight_lumped=cc_weight_lumped)
     return (
         header
         + unit_subckt
@@ -898,9 +921,9 @@ def _gen_template_tcl(
     index_2: capacitance point(s) applied by Liberate at PAD_i pins.
              Accepts a single float or a list of floats for multi-point
              load sweeps (used by co_opt lookup-table mode).
-             When channel_rc=1 is embedded in the netlist, pass the RX
-             device input cap only (output_loads_pF[0] from config, typically
-             0.1867 pF).  When channel_rc=0, pass total_shunt_C_fF/1000.
+             When channel_rc=1 the netlist already carries both dies'
+             pad/bump/ESD, so pass the RX *device* input cap only.
+             When channel_rc=0, pass total_shunt_C_full_fF/1000.
     VDD/VSS set from config.
     """
     slew_str = " ".join(str(s) for s in input_slews_ns)
@@ -1345,7 +1368,8 @@ def _parse_tx_channel_results(tx_result: TxNetlistResult, ds_path: str) -> None:
 def gen_netlist(cfg, ch_result, eq_result, run_dir: str,
                rx_cap_in_pF=None,
                tx_sizing_result=None,
-               cap_in_pF_override: Optional[float] = None) -> TxNetlistResult:
+               cap_in_pF_override: Optional[float] = None,
+               cc_weight_lumped: Optional[float] = None) -> TxNetlistResult:
     """
     Generate TX netlist, write all Liberate scripts, and run characterization.
 
@@ -1431,18 +1455,16 @@ def gen_netlist(cfg, ch_result, eq_result, run_dir: str,
     # ------------------------------------------------------------------
     use_channel_rc = getattr(cfg.liberate, 'tx_include_channel_rc', False)
 
-    # total_shunt_C_fF covers the TX-side channel network (TX pad, ESD, bump,
-    # TX ipos pad, trace, RX ipos pad).  When channel_rc is embedded, the TX
-    # driver also charges the RX chiplet parasitics (bump + pad + ESD) which
-    # appear as the Liberate output load (rx_cap_in_pF = measured rxip PAD cap).
-    # Include that load in chain sizing so the inverter is sized for the true
-    # total capacitance it must drive.
-    cap_load_pF = ch_result.total_shunt_C_fF / 1000.0
+    # The driver charges both dies' pad/bump/ESD plus the trace, so sizing uses
+    # the full channel cap.  rx_cap_in_pF is the rxip PAD cap (device only,
+    # ~1 fF) — the RX die parasitics come from ch_result, not from it.
+    cap_load_pF = ch_result.total_shunt_C_full_fF / 1000.0
     if use_channel_rc and rx_cap_in_pF is not None:
         rx_cap_scalar = rx_cap_in_pF[0] if isinstance(rx_cap_in_pF, (list, tuple)) else rx_cap_in_pF
         cap_load_pF += rx_cap_scalar
         print(f"  [TX] Chain sizing load: {ch_result.total_shunt_C_fF:.1f} fF (channel) "
-              f"+ {rx_cap_scalar*1000:.1f} fF (RX pad cap) = {cap_load_pF*1000:.1f} fF total")
+              f"+ {ch_result.rx_side_C_fF:.1f} fF (RX die) "
+              f"+ {rx_cap_scalar*1000:.1f} fF (RX device) = {cap_load_pF*1000:.1f} fF total")
 
     num_stages, inv_sizes = _size_inv_chain(
         w_n_min     = tx.w_n_um,
@@ -1486,6 +1508,7 @@ def gen_netlist(cfg, ch_result, eq_result, run_dir: str,
         cc_ratio_pad       = cc_ratio_pad,
         signal_pairs       = tx_sp,
         predriver_r_ohm    = getattr(cfg.channel_hidden, 'predriver_r_ohm', 0.0),
+        cc_weight_lumped   = cc_weight_lumped,
     )
     _write(tx_dir, "txip.scs", scs_text)
 
@@ -1518,7 +1541,9 @@ def gen_netlist(cfg, ch_result, eq_result, run_dir: str,
             load_pF = lib.output_loads_pF[0]
             print(f"  [TX] Using config output_loads_pF[0] as load: {load_pF:.4f} pF")
     else:
-        load_pF = ch_result.total_shunt_C_fF / 1000.0  # full channel cap
+        # channel_rc=0 disables every channel cap in the netlist (including the
+        # RX die's), so the external load stands in for the whole channel.
+        load_pF = ch_result.total_shunt_C_full_fF / 1000.0
     template_text = _gen_template_tcl(
         load_pF         = load_pF,
         num_lanes       = lane_count,

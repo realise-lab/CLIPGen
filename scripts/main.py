@@ -206,6 +206,14 @@ class LiberateConfig:
     # Liberate characterizes TX+channel in one shot.  get_metrics will then
     # skip the separate analytical E_ch term to avoid double-counting.
     tx_include_channel_rc: bool = False
+    # co_opt explores with a 1-lane netlist (coupling lumped to VSS at the mean
+    # per-lane weight) instead of the full lane_count.  Stage 5 collateral is
+    # always full-lane.  False reproduces the pre-optimisation behaviour.
+    co_opt_single_lane: bool = True
+    # Output load the RX is graded against, in co_opt and in the reported RX
+    # delay.  null -> mid element of output_loads_pF.  The full grid is still
+    # characterised for the Stage-5 deliverable .lib.
+    co_opt_rx_load_pF: Optional[float] = None
 
 
 @dataclass
@@ -307,7 +315,7 @@ class CoOptConfig:
     max_latency_ui:      float = 0.0        # TX+RX latency upper bound in UI (0 = auto from UCIe spec)
     n_tx_configs:        int   = 8          # number of TX configurations to characterise
     n_rx_configs:        int   = 8          # number of RX configurations to characterise
-    n_tx_load_points:    int   = 6          # load-sweep points per TX Liberate run
+    n_tx_load_points:    int   = 4          # load-sweep points per TX Liberate run
     n_rx_slew_points:    int   = 6          # slew-sweep points per RX Liberate run
     max_parallel:        int   = 4          # max concurrent Liberate runs
     pareto_selection:    str   = "balanced" # which Pareto point to pick: 'balanced', 'best_power', 'best_delay'
@@ -619,7 +627,7 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
                                  co_opt_raw.get("budget_per_rx", 8)),
             n_rx_configs       = co_opt_raw.get("n_rx_configs",
                                  co_opt_raw.get("n_rx_seeds", 8)),
-            n_tx_load_points   = co_opt_raw.get("n_tx_load_points", 6),
+            n_tx_load_points   = co_opt_raw.get("n_tx_load_points", 4),
             n_rx_slew_points   = co_opt_raw.get("n_rx_slew_points", 6),
             max_parallel       = co_opt_raw.get("max_parallel", 4),
             pareto_selection   = _raw_selection,
@@ -1030,9 +1038,9 @@ def run_single(cfg: Config, run_dir: str) -> None:
     # ------------------------------------------------------------------
     # Stage 4: TX/RX Sizing Exploration (Pareto)
     #
-    # Single-lane Liberate runs in parallel to explore the TX/RX sizing
-    # space.  TX input slew = rise_fall_pct_ui × UI.  Produces the
-    # Pareto frontier of (energy/bit, delay).
+    # Parallel Liberate runs over the TX/RX sizing space, single-lane when
+    # liberate.co_opt_single_lane is set.  TX input slew = rise_fall_pct_ui × UI.
+    # Produces the Pareto frontier of (energy/bit, delay).
     # ------------------------------------------------------------------
     _stage(4, "TX/RX sizing exploration (Pareto)")
     co_result = None
@@ -1181,7 +1189,7 @@ def run_single(cfg: Config, run_dir: str) -> None:
         # The exploration step uses interpolated LUT metrics which may deviate
         # from the real Liberate numbers, so some originally-selected points
         # may be dominated after the real characterisation.
-        filtered_points, filtered_metrics = _refilter_pareto(
+        filtered_points, filtered_metrics, kept_indices = _refilter_pareto(
             design_points, pareto_metrics
         )
         n_dropped = len(design_points) - len(filtered_points)
@@ -1189,11 +1197,13 @@ def run_single(cfg: Config, run_dir: str) -> None:
             print(f"\n  [Pareto re-filter] Dropped {n_dropped} point(s) "
                   f"dominated in real metrics "
                   f"({len(filtered_points)} remain on true Pareto front).")
+            _remove_dropped_pareto_dirs(run_dir, n_points, kept_indices)
 
         # Save top-level Pareto summary figure and table
         _pareto_selection = cfg.co_opt.pareto_selection if cfg.co_opt is not None else "balanced"
         _save_pareto_summary(filtered_points, filtered_metrics, run_dir,
-                             selection=_pareto_selection)
+                             selection=_pareto_selection,
+                             point_dirs=kept_indices)
     else:
         # No co-opt or exploration failed — single point, default sizing
         # (or a user-pinned fixed TX chain, if tx_fixed_sizing is enabled)
@@ -1296,8 +1306,11 @@ def run_single(cfg: Config, run_dir: str) -> None:
     _stage(6, "Summary")
     if co_result is not None and co_result.pareto_front:
         n_pts = len(co_result.pareto_front)
-        print(f"  Generated collateral for {n_pts} Pareto-optimal "
-              f"design point(s).")
+        n_kept = sum(1 for i in range(n_pts)
+                     if os.path.isdir(os.path.join(run_dir, f"pareto_{i:03d}")))
+        print(f"  Retained collateral for {n_kept} Pareto-optimal "
+              f"design point(s)" + (f" ({n_pts - n_kept} dropped by re-filter)."
+                                    if n_kept != n_pts else "."))
         if co_result.csv_path:
             print(f"  Exploration results : {co_result.csv_path}")
         if co_result.plot_path:
@@ -1310,7 +1323,8 @@ def run_single(cfg: Config, run_dir: str) -> None:
             print(f"  Summary figure      : {summary_plot}")
         for idx in range(n_pts):
             pdir = os.path.join(run_dir, f"pareto_{idx:03d}")
-            print(f"  Pareto {idx:>2} collateral: {pdir}")
+            if os.path.isdir(pdir):
+                print(f"  Pareto {idx:>2} collateral: {pdir}")
     else:
         print(f"  Link collateral generated in: {run_dir}")
 
@@ -1330,12 +1344,32 @@ def _write_metrics_csv(metrics, run_dir: str) -> None:
     print(f"  → Metrics saved to {csv_path}")
 
 
+def _remove_dropped_pareto_dirs(run_dir: str, n_points: int, kept_indices) -> None:
+    """Delete the pareto_NNN directories of points dropped by the re-filter.
+
+    Survivors keep their original numbers — renaming would invalidate the
+    absolute paths Liberate embeds in its saved decks and .ldb files.  The
+    summary CSV carries the same numbers in point_idx, so the two stay matched.
+    """
+    import shutil
+    keep = set(kept_indices)
+    for idx in range(n_points):
+        if idx in keep:
+            continue
+        d = os.path.join(run_dir, f"pareto_{idx:03d}")
+        if os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+            print(f"    removed dominated point collateral: {d}")
+
+
 def _refilter_pareto(design_points, metrics_list):
     """
     Re-compute the Pareto front using actual (full-collateral) LinkMetrics.
 
-    Returns (filtered_points, filtered_metrics) — parallel lists containing
-    only the non-dominated subset, sorted by ascending worst-case delay.
+    Returns (filtered_points, filtered_metrics, kept_indices) — parallel lists
+    containing only the non-dominated subset, sorted by ascending worst-case
+    delay, plus each survivor's index in the input lists (i.e. its pareto_NNN
+    directory number).
 
     Dominance is judged on (E_total, worst-case delay) where
     worst-case delay = max(total_delay_rr_ps, total_delay_ff_ps).
@@ -1357,14 +1391,14 @@ def _refilter_pareto(design_points, metrics_list):
                 return True
         return False
 
-    non_dominated = [(p, m) for idx, (p, m) in enumerate(combined)
+    non_dominated = [(p, m, idx) for idx, (p, m) in enumerate(combined)
                      if not _is_dominated(idx)]
-    non_dominated.sort(key=lambda pm: max(pm[1].total_delay_rr_ps,
-                                          pm[1].total_delay_ff_ps))
+    non_dominated.sort(key=lambda pmi: max(pmi[1].total_delay_rr_ps,
+                                           pmi[1].total_delay_ff_ps))
     if non_dominated:
-        pts, mets = zip(*non_dominated)
-        return list(pts), list(mets)
-    return [], []
+        pts, mets, idxs = zip(*non_dominated)
+        return list(pts), list(mets), list(idxs)
+    return [], [], []
 
 
 def _select_recommended_pareto_idx(metrics_list, selection: str = "balanced"):
@@ -1504,7 +1538,7 @@ def _write_recommended_point_text(run_dir: str, point_idx: int, point, metrics,
 
 
 def _save_pareto_summary(design_points, metrics_list, run_dir: str,
-                         selection: str = "balanced"):
+                         selection: str = "balanced", point_dirs=None):
     """Save pareto_summary.csv and pareto_summary.png to the top-level run_dir.
 
     Parameters
@@ -1545,10 +1579,14 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
         "E_clock_pJ_per_bit", "clock_power_total_mW",
         "E_total_pJ_per_bit", "total_delay_wc_ps", "total_delay_rr_ps", "total_delay_ff_ps",
     ]
+    # point_idx names the pareto_NNN directory the row belongs to, so the CSV,
+    # the PNG labels and the surviving folders stay in one-to-one correspondence
+    # after the re-filter drops points.
+    dir_of = (lambda i: point_dirs[i]) if point_dirs else (lambda i: i)
     rows = []
     for idx, (point, metrics) in enumerate(zip(design_points, metrics_list)):
         row = {
-            "point_idx":          idx,
+            "point_idx":          dir_of(idx),
             "is_recommended":     int(recommended_idx is not None and idx == recommended_idx),
             "tx_num_stages":      point.tx_num_stages,
             "tx_stage_ratio":     round(point.tx_stage_ratio, 4),
@@ -1585,7 +1623,7 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
     # ------------------------------------------------------------------
     def _area_txt_for(idx):
         txt = ""
-        rpt = os.path.join(run_dir, f"pareto_{idx:03d}", "area_report.txt")
+        rpt = os.path.join(run_dir, f"pareto_{dir_of(idx):03d}", "area_report.txt")
         if os.path.isfile(rpt):
             with open(rpt) as fh:
                 txt = fh.read()
@@ -1593,7 +1631,7 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
 
     if recommended_idx is not None:
         txt_path = _write_recommended_point_text(
-            run_dir, recommended_idx,
+            run_dir, dir_of(recommended_idx),
             design_points[recommended_idx], metrics_list[recommended_idx],
             area_report_text=_area_txt_for(recommended_idx),
             label="Recommended Pareto Point — Balanced (min Euclidean distance to ideal)",
@@ -1603,7 +1641,7 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
 
     if save_all and best_power_idx is not None:
         txt_path = _write_recommended_point_text(
-            run_dir, best_power_idx,
+            run_dir, dir_of(best_power_idx),
             design_points[best_power_idx], metrics_list[best_power_idx],
             area_report_text=_area_txt_for(best_power_idx),
             label="Best-Power Pareto Point — Minimum energy per bit",
@@ -1613,7 +1651,7 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
 
     if save_all and best_delay_idx is not None:
         txt_path = _write_recommended_point_text(
-            run_dir, best_delay_idx,
+            run_dir, dir_of(best_delay_idx),
             design_points[best_delay_idx], metrics_list[best_delay_idx],
             area_report_text=_area_txt_for(best_delay_idx),
             label="Best-Delay Pareto Point — Minimum worst-case link delay",
@@ -1636,7 +1674,9 @@ def _save_pareto_summary(design_points, metrics_list, run_dir: str,
     delays   = [max(m.total_delay_rr_ps, m.total_delay_ff_ps) for m in metrics_list]
 
     # Sort by worst-case delay so the step line is drawn left-to-right
-    sorted_pts = sorted(zip(delays, energies, range(len(delays))))
+    # Annotate with the pareto_NNN directory number, matching the CSV.
+    sorted_pts = sorted(zip(delays, energies,
+                            [dir_of(i) for i in range(len(delays))]))
     sd  = [d for d, _, _ in sorted_pts]
     se  = [e for _, e, _ in sorted_pts]
     ids = [i for _, _, i in sorted_pts]

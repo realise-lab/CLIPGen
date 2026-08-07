@@ -177,9 +177,16 @@ class ChannelResult:
     trace_type:           str
     esd_type:             str
 
-    # RC summary
+    # RC summary — TX die + trace + both interposer pads
     total_series_R_ohm:   float
     total_shunt_C_fF:     float
+    # RX die parasitics (RX microbump + RX chiplet pad + RX ESD).  txip.scs
+    # instantiates these when rx_pad_bump_rc=1, so anything modelling the whole
+    # TX->RX path or sized against the netlist wants the *_full_* values.
+    rx_side_C_fF:          float
+    rx_side_R_ohm:         float
+    total_shunt_C_full_fF: float     # = total_shunt_C_fF + rx_side_C_fF
+    total_series_R_full_ohm: float   # = total_series_R_ohm + rx_side_R_ohm
 
     # Frequency reference
     nyquist_freq_GHz:     float   # = data_rate / 2  (NRZ)
@@ -320,6 +327,9 @@ def get_channel(cfg) -> ChannelResult:
 
     total_R   = R_pad_chip + R_bump + 2*R_pad_ipos + R_trace
     total_C   = C_pad_chip + C_esd + C_bump + 2*C_pad_ipos + C_trace
+    # RX die mirrors the TX die's pad/bump/ESD.
+    C_rx_side = C_bump + C_pad_chip + C_esd
+    R_rx_side = R_bump + R_pad_chip
     elmore_ps = total_R * total_C * 1e-3  # Ohm * fF -> ps
 
     # Delay in unit intervals: 1 UI = 1 / data_rate [ns] = 1000 / data_rate [ps]
@@ -352,6 +362,10 @@ def get_channel(cfg) -> ChannelResult:
         esd_type             = esd_type,
         total_series_R_ohm   = total_R,
         total_shunt_C_fF     = total_C,
+        rx_side_C_fF         = C_rx_side,
+        rx_side_R_ohm        = R_rx_side,
+        total_shunt_C_full_fF = total_C + C_rx_side,
+        total_series_R_full_ohm = total_R + R_rx_side,
         nyquist_freq_GHz     = nyquist_GHz,
         elmore_delay_ps      = elmore_ps,
         elmore_delay_UI      = elmore_UI,

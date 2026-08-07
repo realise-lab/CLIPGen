@@ -132,7 +132,8 @@ def _extract_unit_subckt(content: str, unit_name: str) -> str:
 
 
 def _gen_rxip_wrapper_scs(lane_count: int, use_coupling_cap: bool = False,
-                          signal_pairs: Optional[list] = None) -> str:
+                          signal_pairs: Optional[list] = None,
+                          cc_weight_lumped: Optional[float] = None) -> str:
     """
     Generate '.subckt rxip ... .ends rxip' for lane_count RX lanes.
 
@@ -149,7 +150,7 @@ def _gen_rxip_wrapper_scs(lane_count: int, use_coupling_cap: bool = False,
       - Otherwise, sequential pairs (0-1, 1-2, ..., N-2 to N-1) at unit
         distance.
     """
-    _SHIELD_SUPPRESSION = 0.1
+    import area as _area
 
     lines = [".subckt rxip \\"]  # opening line with continuation
 
@@ -174,15 +175,23 @@ def _gen_rxip_wrapper_scs(lane_count: int, use_coupling_cap: bool = False,
     for i in range(lane_count):
         lines.append(f"xrx{i:<2} PAD_{i:<2} VDD VSS OUT_{i:<2} rx")
 
+    if lane_count == 1 and use_coupling_cap and cc_weight_lumped:
+        # Single-lane co_opt: lump the PAD-to-PAD coupling to VSS at the mean
+        # weight so the parsed PAD cap matches the multi-lane average.
+        lines.append("")
+        lines.append(
+            f"* Inter-lane PAD coupling lumped to VSS at mean weight {cc_weight_lumped:.4f}"
+        )
+        lines.append(
+            f"Cc_pad_0_gnd PAD_0 VSS '{cc_weight_lumped:.4f}*Cc_rx_pad_fF*1e-15'"
+        )
+
     if use_coupling_cap and lane_count >= 2:
         # Build coupling pair list
         cc_pairs = []
         if signal_pairs is not None:
             for sp in signal_pairs:
-                scale = (1.0 / sp.dist_pitches) if sp.dist_pitches > 0 else 1.0
-                if sp.shielded:
-                    scale *= _SHIELD_SUPPRESSION
-                cc_pairs.append((sp.lane_i, sp.lane_j, scale))
+                cc_pairs.append((sp.lane_i, sp.lane_j, _area.signal_pair_weight(sp)))
         else:
             for i in range(lane_count - 1):
                 cc_pairs.append((i, i + 1, 1.0))
@@ -196,7 +205,7 @@ def _gen_rxip_wrapper_scs(lane_count: int, use_coupling_cap: bool = False,
             )
             lines.append(
                 f"*   Scaled by 1/distance; shielded pairs suppressed to "
-                f"{_SHIELD_SUPPRESSION}x."
+                f"{_area.SHIELD_SUPPRESSION}x."
             )
         else:
             lines.append(
@@ -348,6 +357,7 @@ def _gen_rxip_scs(
     use_coupling_cap:  bool  = False,
     cc_rx_pad_fF:      float = 1.0,
     signal_pairs:      Optional[list] = None,
+    cc_weight_lumped:  Optional[float] = None,
 ) -> str:
     """
     Return the full rxip.scs SPICE text.
@@ -409,7 +419,8 @@ def _gen_rxip_scs(
         )
 
     wrapper = _gen_rxip_wrapper_scs(lane_count, use_coupling_cap=use_coupling_cap,
-                                    signal_pairs=signal_pairs)
+                                    signal_pairs=signal_pairs,
+                                    cc_weight_lumped=cc_weight_lumped)
     return header + unit_subckt + "\n\n" + wrapper
 
 
@@ -418,8 +429,10 @@ def _gen_rxip_scs(
 # ---------------------------------------------------------------------------
 
 
-def _gen_char_tcl(vdd: float, temp: float) -> str:
-    """Generate char.tcl for rxip with the given VDD and temperature."""
+def _gen_char_tcl(vdd: float, temp: float, user_arcs_only: bool = False) -> str:
+    """Generate char.tcl for rxip.  user_arcs_only restricts characterisation to
+    the arcs template.tcl declares; without it Liberate auto-detects them all."""
+    _ua = " -user_arcs_only" if user_arcs_only else ""
     return f"""\
 # Liberate characterization script for rxip
 set rundir $env(PWD)
@@ -440,7 +453,7 @@ source ${{rundir}}/define_leafcell.tcl
 
 read_spice -format spectre ${{rundir}}/rxip.scs
 
-char_library -ccs -ecsm -cells ${{cells}}
+char_library -ccs -ecsm -cells ${{cells}}{_ua}
 
 write_library -overwrite ${{rundir}}/LIBRARY/rxip_nldm.lib
 write_verilog ${{rundir}}/LIBRARY/rxip.v
@@ -537,9 +550,15 @@ def _gen_template_tcl(
     slew_lower_fall:  float, slew_upper_fall: float,
     input_slews_ns:   List[float],
     vdd:              float,
+    arc_lanes:        Optional[List[int]] = None,
 ) -> str:
     """
     Generate template.tcl for rxip with *num_lanes* lanes.
+
+    arc_lanes : restrict define_arc to these lanes (co_opt passes [0]).  Every
+        lane is the same circuit, so one arc suffices, while the netlist stays
+        full-width so reported power matches the Stage-5 characterisation.
+        Only takes effect with char_library -user_arcs_only.
 
     index_1: input slew values from config
     index_2: output load sweep (multiple points — RX drives internal core logic,
@@ -569,7 +588,8 @@ def _gen_template_tcl(
     # ---- define_arc lines (diagonal, R+F per lane) ----
     full_pinlist = " ".join(pad_pins) + " " + " ".join(out_pins)
     arc_lines = []
-    for i in range(num_lanes):
+    _lanes = range(num_lanes) if arc_lanes is None else arc_lanes
+    for i in _lanes:
         for edge in ("R", "F"):
             pad_vec = " ".join(edge if j == i else "0" for j in range(num_lanes))
             out_vec = " ".join(edge if j == i else "X" for j in range(num_lanes))
@@ -1351,7 +1371,8 @@ def parse_tx_output_transition(tx_dir: str) -> Optional[List[float]]:
 
 
 def gen_netlist(cfg, ch_result, term_result, run_dir: str,
-               tx_result=None) -> RxNetlistResult:
+               tx_result=None, cc_weight_lumped: Optional[float] = None,
+               single_arc: bool = False) -> RxNetlistResult:
     """
     Generate RX netlist, write all Liberate scripts, and run characterization.
 
@@ -1442,6 +1463,7 @@ def gen_netlist(cfg, ch_result, term_result, run_dir: str,
         l_um               = tx.l_um,
         nf                 = tx.nf,
         spec               = DeviceSpec.from_cfg(cfg),
+        cc_weight_lumped   = cc_weight_lumped,
         r_bias_hi_ohm      = r_bias_hi,
         r_bias_lo_ohm      = r_bias_lo,
         use_coupling_cap   = cc_enabled,
@@ -1465,6 +1487,7 @@ def gen_netlist(cfg, ch_result, term_result, run_dir: str,
     template_text = _gen_template_tcl(
         output_loads_pF = lib.output_loads_pF,
         num_lanes       = lane_count,
+        arc_lanes       = [0] if single_arc else None,
         slew_lower_rise = lib.slew_lower_rise,
         slew_upper_rise = lib.slew_upper_rise,
         slew_lower_fall = lib.slew_lower_fall,
@@ -1483,7 +1506,8 @@ def gen_netlist(cfg, ch_result, term_result, run_dir: str,
     # ------------------------------------------------------------------
     # 6. char.tcl
     # ------------------------------------------------------------------
-    _write(rx_dir, "char.tcl", _gen_char_tcl(proc.vdd, proc.temp))
+    _write(rx_dir, "char.tcl", _gen_char_tcl(proc.vdd, proc.temp,
+                                            user_arcs_only=single_arc))
 
     # ------------------------------------------------------------------
     # 7. run.sh

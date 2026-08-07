@@ -122,8 +122,10 @@ def get_equalization(cfg, ch_result, term_result=None) -> EqualizationResult:
     hid    = cfg.equalization_hidden
     lk     = cfg.link
 
-    R_ch = ch_result.total_series_R_ohm   # Ohm
-    C_ch = ch_result.total_shunt_C_fF     # fF
+    # Whole TX->RX path, RX die pad/bump/ESD included: that is the loss the
+    # receiver actually sees, and what the EQ is being sized against.
+    R_ch = ch_result.total_series_R_full_ohm   # Ohm
+    C_ch = ch_result.total_shunt_C_full_fF     # fF
     f_ny = ch_result.nyquist_freq_GHz     # GHz
 
     # Channel -3dB corner: f_3dB = 1 / (2*pi*R*C)

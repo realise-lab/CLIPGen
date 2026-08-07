@@ -131,17 +131,23 @@ the per-PDK template directory it points to. See **Adding a PDK** below.
 
 ## Pipeline Stages
 
-`scripts/main.py` orchestrates seven stages in sequence:
+`scripts/main.py` orchestrates six stages in sequence:
 
 | Stage | Module | Output |
 |---|---|---|
 | 1 | `channel.py` | Per-component C/R breakdown; total channel RC |
 | 2 | `termination.py` | Termination recommendation and power budget |
 | 3 | `equalization.py` | Passive EQ decision; R_eq / C_eq values |
-| 4 | `tx.py` | `txip.scs`, Liberate scripts → `txip_nldm.lib` |
-| 5 | `rx.py` | `rxip.scs`, Liberate scripts → `rxip_nldm.lib` |
-| 6 | `get_metrics.py` | Energy/delay metrics CSV; summary report |
-| 7 | `gen_verilog.py`, `gen_lef.py` | `tx.v`, `rx.v`, `link_ip.lef` |
+| 4 | `co_opt_pareto.py` | TX/RX sizing exploration → (energy/bit, delay) Pareto frontier |
+| 5 | `tx.py`, `rx.py`, `link.py`, `get_metrics.py`, `gen_verilog.py`, `gen_lef.py` | Full collateral per Pareto point: `txip_nldm.lib`, `rxip_nldm.lib`, `link_ip_nldm.lib`, metrics CSV, `tx.v`/`rx.v`, `link_ip.lef` |
+| 6 | — | Summary across design points |
+
+**Stage 4 characterises one lane, Stage 5 characterises all of them.** Every lane is the same
+circuit, so exploring the sizing space at the full `lane_count` recomputes one answer N times.
+Stage 4 therefore uses a single-lane netlist with inter-lane coupling lumped to VSS at the mean
+per-lane weight, which makes exploration cost independent of `lane_count` — an x64 link
+explores as fast as an x8. The deliverable collateral in Stage 5 is always full-lane. Control
+it with `liberate.co_opt_single_lane` (see [`configs/README.md`](configs/README.md)).
 
 All stage outputs are written to a timestamped run directory:
 

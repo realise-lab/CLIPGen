@@ -778,6 +778,41 @@ class SignalPair:
     shielded:       bool    # True if a VDD/VSS bump sits between the pair
 
 
+# Coupling suppression applied when a VDD/VSS bump sits between a pair.
+SHIELD_SUPPRESSION = 0.1
+
+
+def signal_pair_weight(sp: SignalPair) -> float:
+    """Coupling scale for one pair: 1/distance, shielded pairs suppressed."""
+    scale = (1.0 / sp.dist_pitches) if sp.dist_pitches > 0 else 1.0
+    return scale * SHIELD_SUPPRESSION if sp.shielded else scale
+
+
+def mean_lane_coupling_weight(signal_pairs, lane_count: int) -> float:
+    """
+    Mean over lanes of the total coupling weight touching each lane.
+
+    Used by single-lane co_opt: one synthetic lane carrying this weight
+    reproduces the multi-lane arc average, whereas picking a real lane would
+    take an edge lane (fewest neighbours) and bias the search optimistic.
+
+    Falls back to the sequential-pair topology used when no bump map is
+    present, where interior lanes have weight 2 and the two edges have 1.
+    """
+    if lane_count < 2:
+        return 0.0
+    if not signal_pairs:
+        return 2.0 * (lane_count - 1) / lane_count
+    w = [0.0] * lane_count
+    for sp in signal_pairs:
+        s = signal_pair_weight(sp)
+        if 0 <= sp.lane_i < lane_count:
+            w[sp.lane_i] += s
+        if 0 <= sp.lane_j < lane_count:
+            w[sp.lane_j] += s
+    return sum(w) / lane_count
+
+
 def get_signal_pairs(
     bm: BumpMap,
     kind: str,

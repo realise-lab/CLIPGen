@@ -59,10 +59,16 @@
     "max_latency_ui": "auto",
     "n_tx_configs": 16,
     "n_rx_configs": 16,
-    "n_tx_load_points": 8,
+    "n_tx_load_points": 4,
     "n_rx_slew_points": 8,
     "max_parallel": 32,
     "pareto_selection": "all"
+  },
+  "tx_fixed_sizing": {
+    "enabled": false,
+    "num_stages": 6,
+    "stage_ratio": 4.0,
+    "beta_ratio": 2
   },
   "liberate": {
     "slew_lower_rise": 0.2,

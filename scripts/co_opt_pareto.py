@@ -661,7 +661,8 @@ def _build_tx_lookup(lib_path: str) -> Optional[dict]:
     return result
 
 
-def _build_rx_lookup(lib_path: str) -> Optional[dict]:
+def _build_rx_lookup(lib_path: str,
+                     target_load_pF: Optional[float] = None) -> Optional[dict]:
     """
     Build RX lookup table from a .lib characterised with K input slews × loads.
 
@@ -688,7 +689,12 @@ def _build_rx_lookup(lib_path: str) -> Optional[dict]:
         return None
 
     def _avg_row_col0(arcs):
-        """Average arcs at column 0 across all rows — returns list[float] of len=n_slews."""
+        """Average arcs at the graded load column across all rows.
+
+        The full output_loads_pF grid is characterised (its composition affects
+        Liberate's reported internal_power, so it must match the Stage-5 run);
+        this picks the column the search grades against.
+        """
         n_rows = max((len(arc.get("values", [])) for arc in arcs), default=0)
         if n_rows == 0:
             return []
@@ -698,7 +704,13 @@ def _build_rx_lookup(lib_path: str) -> Optional[dict]:
             for arc in arcs:
                 rows = arc.get("values", [])
                 if i < len(rows) and rows[i]:
-                    vals.append(rows[i][0])
+                    idx2 = arc.get("index_2") or []
+                    if target_load_pF is None or not idx2:
+                        j = 0
+                    else:
+                        j = min(range(len(idx2)),
+                                key=lambda k: abs(idx2[k] - target_load_pF))
+                    vals.append(rows[i][min(j, len(rows[i]) - 1)])
             result.append(sum(vals) / len(vals) if vals else 0.0)
         return result
 
@@ -744,15 +756,12 @@ def _match_pair_from_tables(
 
     Note on energy
     --------------
-    The .lib ``internal_power (VDD)`` captures the **total** energy from the
-    VDD rail per output transition, including both internal node switching and
-    the charging of the external output load capacitance (through PMOS when
-    the output rises).  This is the same quantity as the "Internal Switching
-    Power @VDD" in the Liberate text datasheet used by get_metrics.
-
-    Therefore the per-bit energy formula mirrors _compute_energy:
+    The .lib ``internal_power (VDD)`` covers internal node switching only — it
+    does NOT include the external output-load charging energy.  Measured: TX
+    rise_power is bit-identical (838.907 fJ) across a 50x sweep of index_2.
+    Same quantity as "Internal Switching Power @VDD" in the Liberate datasheet
+    used by get_metrics, so the per-bit formula mirrors _compute_energy:
         E_tx = alpha * (rise_power + fall_power) / 2
-    with no separate load-charging term (it is already embedded in rise_power).
 
     Returns dict with: tx_delay_rr_ns, tx_delay_ff_ns, tx_slew_ns, rx_cap_in_pF,
                        E_tx_pJ, E_rx_pJ, E_total_pJ, total_delay_rr_ps,
@@ -784,9 +793,8 @@ def _match_pair_from_tables(
     E_rx  = alpha * (rx_pwr_rise + rx_pwr_fall) / 2.0
 
     # Re-attribute RX load-cap energy: mirrors _compute_energy in get_metrics.
-    # TX Liberate uses rx_cap as external load; energy to charge that cap per
-    # bit (alpha × C_rx × VDD² / 2) is dissipated inside the RX device.
-    # Subtract it from E_tx and add to E_rx so E_total is unchanged.
+    # Total-conserving (E_tx + E_rx unchanged), so this only shifts the TX/RX
+    # split of the ~0.3 fJ RX gate-cap term.
     E_rx_cap = alpha * rx_cap * (vdd ** 2) / 2.0
     E_tx = max(0.0, E_tx - E_rx_cap)
     E_rx += E_rx_cap
@@ -827,7 +835,7 @@ def run_co_opt(
     n_rx_configs:        int   = 8,
     cap_in_pF_override:  Optional[float] = None,
     max_parallel:        int   = 4,
-    n_tx_load_points:    int   = 6,
+    n_tx_load_points:    int   = 4,
     n_rx_slew_points:    int   = 6,
     pareto_selection:    str   = "balanced",
 ) -> Optional[CoOptResult]:
@@ -836,21 +844,22 @@ def run_co_opt(
 
     Lookup-Table Methodology  (O(N_tx + N_rx) Liberate runs)
     ---------------------------------------------------------
-    Each TX configuration is characterised once with a **sweep of output
-    loads** (covering the full range of possible RX input capacitances).
-    This yields a 1×K NLDM .lib table: delay, output slew, and internal
-    switching power as functions of load.
+    RX runs first, because the TX load axis is the RX input capacitance:
 
-    Each RX configuration is characterised once with a **sweep of input
-    slews** (covering the full range of possible TX output slews).
-    This yields a K×1 NLDM .lib table: delay and internal switching power
-    as functions of input slew, plus the measured input capacitance.
+      Phase 1-2  Each RX config is characterised over a **sweep of input
+                 slews** (bracketing the possible TX output slews), yielding a
+                 K×1 NLDM table plus the *measured* PAD input capacitance.
+      Phase 3    Each TX config is characterised over a **sweep of output
+                 loads** bracketing those measured caps, yielding a 1×K table
+                 of delay, output slew and internal switching power vs load.
+      Phase 4    Each (TX_i, RX_j) pair is matched by interpolation:
+                   1. Interpolate TX_i at load = RX_j.cap → delay, slew, power.
+                   2. Interpolate RX_j at input_slew = TX_i output slew.
+                   3. Sum delays and energies.
 
-    For each (TX_i, RX_j) pair the metrics are obtained by interpolation:
-      1. Obtain RX_j input cap from its .lib.
-      2. Interpolate TX_i tables at load = RX_j.cap → TX delay, slew, power.
-      3. Interpolate RX_j tables at input_slew = TX_i output slew → RX metrics.
-      4. Sum delays and energies.
+    Running RX first is what makes step 1 a genuine interpolation.  Sizing the
+    load sweep from the analytical Cox estimate instead put the whole sweep
+    ~30-50x above every query point, so every pair clamped to the table edge.
 
     This reduces N_tx × N_rx Liberate invocations to N_tx + N_rx — a
     factor-of-min(N_tx, N_rx) speed-up.
@@ -867,7 +876,7 @@ def run_co_opt(
     n_rx_configs       : Number of RX configurations to explore (default 8)
     cap_in_pF_override : Unit inverter cap override (skips Q/V sim)
     max_parallel       : Maximum concurrent Liberate runs (default 4)
-    n_tx_load_points   : Number of load-sweep points for TX characterisation (default 6)
+    n_tx_load_points   : Number of load-sweep points for TX characterisation (default 4)
     n_rx_slew_points   : Number of slew-sweep points for RX characterisation (default 6)
 
     Returns
@@ -902,6 +911,35 @@ def run_co_opt(
     cfg_explore = copy.deepcopy(cfg)
     tx_input_slew_ns = rise_fall_pct_ui * ui_ns
     cfg_explore.liberate.input_slews_ns = [tx_input_slew_ns]
+
+    # RX output load the search grades against.  The full output_loads_pF grid
+    # is still characterised: Liberate's reported internal_power depends on the
+    # composition of the sweep (the measurement window is set by its slowest
+    # point), so collapsing the grid would put co_opt on a different energy
+    # scale than Stage 5.  Only the column read from the table is narrowed.
+    import get_metrics as _gm
+    rx_load_pF = _gm.resolve_rx_load_pF(cfg.liberate)
+
+    # Reduced-arc exploration: every lane is the same circuit, so N lanes of
+    # arcs recompute one answer.  TX and RX need different treatment:
+    #   TX - a 1-lane netlist is safe.  Switching energy (~840 fJ) dwarfs the
+    #        per-lane static term Liberate folds into internal_power, so lane
+    #        count moves the numbers by <0.02%.  Gives the O(1) speedup.
+    #   RX - keep the full netlist, characterise one arc.  RX switching energy
+    #        (~0.07 fJ) is *smaller* than that static term, so a 1-lane netlist
+    #        reports a different energy than the Stage-5 run and would break the
+    #        Pareto re-filter.  RX is ~1% of co_opt CPU, so this costs little.
+    import area as _area
+    _lay = getattr(cfg, "layout", None)
+    reduce_arcs = (getattr(cfg.liberate, "co_opt_single_lane", True)
+                   and cfg.link.lane_count > 1)
+    cc_w_tx = None
+    if reduce_arcs:
+        cc_w_tx = _area.mean_lane_coupling_weight(
+            getattr(_lay, "tx_signal_pairs", None), cfg.link.lane_count)
+        print(f"\n  [Co-opt] Reduced-arc mode: {2*cfg.link.lane_count} arcs -> 2  "
+              f"(TX 1-lane netlist, coupling lumped @ w={cc_w_tx:.4f}; "
+              f"RX full {cfg.link.lane_count}-lane netlist + -user_arcs_only)")
 
     total_pairs = n_tx_configs * n_rx_configs
 
@@ -947,9 +985,14 @@ def run_co_opt(
             print(f"  [Co-opt] TX unit-inverter cap: measurement failed, using analytical fallback")
 
     # ------------------------------------------------------------------
-    # Phase 1 — Independent configuration generation
+    # Phase 1 — RX configuration pool
+    #
+    # The RX pool is independent of the TX pool, so it is generated and
+    # characterised FIRST.  The TX pool (Phase 3) then uses the *measured*
+    # RX input capacitances rather than an analytical estimate, which is what
+    # lets the TX load sweep actually bracket the interpolation query points.
     # ------------------------------------------------------------------
-    print("\n  [Co-opt] Phase 1: Generating TX and RX configuration pools...")
+    print("\n  [Co-opt] Phase 1: Generating RX configuration pool...")
 
     def _make_rx_cfg(ps, sr, beta_rx):
         wn1 = max(w_n_min, min(w_max, w_n_min * ps))
@@ -971,72 +1014,26 @@ def run_co_opt(
                 _scale(pt[2], _BR_LO, _BR_HI),
             ))
 
-    # RX chiplet parasitics that appear as part of the TX output load when
-    # the channel RC network is embedded in txip.scs.  The TX must drive:
-    #   channel shunt caps (total_shunt_C_fF) + RX bump + RX chiplet pad + RX ESD
-    # All three RX parasitics are assumed to match the channel model entries.
+    # RX bump + chiplet pad + ESD.  Counted in TX chain sizing (the driver does
+    # charge them, and total_shunt_C_fF stops at the RX interposer pad), but NOT
+    # in the Liberate load: txip.scs already instantiates them when
+    # rx_pad_bump_rc==1, so adding them externally double-counts at the same node.
     use_channel_rc = getattr(cfg.liberate, 'tx_include_channel_rc', False)
-    rx_fixed_cap_pF = 0.0
-    if use_channel_rc:
-        rx_fixed_cap_pF = (
-            ch_result.bump_C_fF
-            + ch_result.pad_chiplet_C_fF
-            + ch_result.esd_C_fF
-        ) / 1000.0
+    rx_fixed_cap_pF = ch_result.rx_side_C_fF / 1000.0 if use_channel_rc else 0.0
 
-    # Analytical gate cap of each RX candidate (device input only)
+    # Reporting/fallback only — the Cox estimate runs ~10-20x low on FinFET, so
+    # Phase 3 uses the measured .lib caps instead.
     cap_gate_analytical = [_analytical_rx_cap_pF(s[3], s[4], l_um) for s in rx_cfgs]
-    # Full RX PAD cap estimate = device gate + known RX chiplet parasitics
-    cap_analytical_full = [c + rx_fixed_cap_pF for c in cap_gate_analytical]
 
-    # Use a representative full cap (median) to anchor TX chain sizing so the
-    # inverter is designed for the true driving load including RX parasitics.
-    sorted_full = sorted(cap_analytical_full)
-    rx_cap_sizing_pF = sorted_full[len(sorted_full) // 2]
-
-    tx_configs = _gen_tx_configs(ch_shunt_cap_pF, tx_obj, n_tx_configs,
-                                 rx_cap_in_pF=rx_cap_sizing_pF,
-                                 tx_cap_in_pF=cap_in_pF_override)
-
-    cap_src = f"measured {cap_in_pF_override*1000:.3f} fF" if cap_in_pF_override else "analytical"
     print(f"  [Co-opt]   RX pool: {len(rx_cfgs)} configs  "
-          f"(gate cap: {min(cap_gate_analytical)*1000:.1f}–{max(cap_gate_analytical)*1000:.1f} fF"
-          f", full PAD cap est: {min(cap_analytical_full)*1000:.1f}–{max(cap_analytical_full)*1000:.1f} fF)")
+          f"(analytical gate cap: {min(cap_gate_analytical)*1000:.2f}–"
+          f"{max(cap_gate_analytical)*1000:.2f} fF, superseded by measurement)")
     print(f"  [Co-opt]   RX fixed parasitics: {rx_fixed_cap_pF*1000:.1f} fF "
-          f"(bump+pad+ESD from ch_result)")
-    print(f"  [Co-opt]   TX pool: {len(tx_configs)} configs  "
-          f"(sized for {rx_cap_sizing_pF*1000:.1f} fF RX cap, TX C_in: {cap_src})")
+          f"(inside txip.scs — not part of the Liberate load)")
 
     # ------------------------------------------------------------------
-    # Phase 2 — Determine sweep ranges and run all Liberate in parallel
+    # Phase 2 — Characterise the RX pool
     # ------------------------------------------------------------------
-
-    # TX load sweep: the RX PAD cap has two components with different certainty:
-    #
-    #  1. rx_fixed_cap_pF (bump + chiplet pad + ESD) — precisely known from
-    #     ch_result for this package/process configuration.  It does NOT vary
-    #     across RX candidates and defines the hard floor of the load.
-    #
-    #  2. Device gate cap (cap_gate_analytical) — estimated analytically from
-    #     (wn + wp) × L × Cox; varies across the RX sizing search space.
-    #
-    # Apply margin only to the uncertain gate-cap component:
-    #   load_lo = rx_fixed_cap_pF + 0.5 × gate_min   (never < 0.5 × gate_min)
-    #   load_hi = rx_fixed_cap_pF + 2.0 × gate_max
-    gate_cap_lo = min(cap_gate_analytical)
-    gate_cap_hi = max(cap_gate_analytical)
-    # rx_fixed_cap_pF is the exact floor (bump+pad+ESD from ch_result), so
-    # use it directly as load_lo with a 5 % safety margin for simulation
-    # variation. Margin only applies to the uncertain gate-cap upper bound.
-    load_lo = max(1e-4, 0.95 * rx_fixed_cap_pF)
-    load_hi = rx_fixed_cap_pF + 2.0 * gate_cap_hi
-    if n_tx_load_points == 1:
-        tx_load_sweep = [(load_lo + load_hi) / 2.0]
-    else:
-        tx_load_sweep = [
-            load_lo * ((load_hi / load_lo) ** (k / (n_tx_load_points - 1)))
-            for k in range(n_tx_load_points)
-        ]
 
     # RX input slew sweep: must bracket the actual TX PAD output slew.
     # When channel RC is embedded in txip.scs, the PAD edge is heavily
@@ -1055,10 +1052,11 @@ def run_co_opt(
             for k in range(n_rx_slew_points)
         ]
 
-    print(f"\n  [Co-opt] Phase 2: Running Liberate characterisations "
-          f"({len(tx_configs)} TX + {len(rx_cfgs)} RX, {max_parallel} parallel)...")
-    print(f"  [Co-opt]   TX load sweep  : {[f'{v*1000:.2f}' for v in tx_load_sweep]} fF")
+    print(f"\n  [Co-opt] Phase 2: Characterising {len(rx_cfgs)} RX configs "
+          f"({max_parallel} parallel)...")
     print(f"  [Co-opt]   RX slew sweep  : {[f'{v*1000:.1f}' for v in rx_slew_sweep]} ps")
+    print(f"  [Co-opt]   RX graded load : {rx_load_pF*1000:.2f} fF "
+          f"(read from the full {len(cfg.liberate.output_loads_pF)}-point grid)")
 
     # ---- TX characterisation worker ----
     def _tx_worker(tx_idx):
@@ -1066,6 +1064,11 @@ def run_co_opt(
         tx_dir   = os.path.join(co_opt_dir, f"tx_{tx_idx:03d}")
         os.makedirs(tx_dir, exist_ok=True)
         cfg_tx   = copy.deepcopy(cfg_explore)
+        if reduce_arcs:
+            cfg_tx.link.lane_count = 1
+            if cfg_tx.layout is not None:
+                cfg_tx.layout.tx_signal_pairs = None
+                cfg_tx.layout.rx_signal_pairs = None
 
         tx_chosen = TxSizingCandidate(
             num_stages     = tx_cfg.num_stages,
@@ -1088,6 +1091,7 @@ def run_co_opt(
                 rx_cap_in_pF       = tx_load_sweep,
                 tx_sizing_result   = tx_sizing_override,
                 cap_in_pF_override = cap_in_pF_override,
+                cc_weight_lumped   = cc_w_tx,
             )
             lib_path = os.path.join(tx_dir, "tx", "LIBRARY", "txip_nldm.lib")
             return tx_idx, lib_path, True
@@ -1108,7 +1112,8 @@ def run_co_opt(
         cfg_rx.liberate.input_slews_ns = rx_slew_sweep
         try:
             rx_result = rx_mod.gen_netlist(
-                cfg_rx, ch_result, term_result, rx_dir, tx_result=None
+                cfg_rx, ch_result, term_result, rx_dir, tx_result=None,
+                single_arc=reduce_arcs,
             )
             lib_path = os.path.join(rx_dir, "rx", "LIBRARY", "rxip_nldm.lib")
             return rx_idx, lib_path, True
@@ -1116,58 +1121,96 @@ def run_co_opt(
             print(f"    RX {rx_idx}: Liberate FAILED — {exc}")
             return rx_idx, None, False
 
-    # Submit all TX and RX jobs in parallel
-    tx_lib_paths: dict  = {}
-    rx_lib_paths: dict  = {}
-    n_tx_ok = n_rx_ok  = 0
-
-    jobs = (
-        [("TX", i) for i in range(len(tx_configs))] +
-        [("RX", i) for i in range(len(rx_cfgs))]
-    )
-
-    def _dispatch(job):
-        kind, idx = job
-        if kind == "TX":
-            return ("TX", *_tx_worker(idx))
-        else:
-            return ("RX", *_rx_worker(idx))
+    rx_lib_paths: dict = {}
+    n_rx_ok = 0
 
     with ThreadPoolExecutor(max_workers=max_parallel) as pool:
-        futures = {pool.submit(_dispatch, job): job for job in jobs}
+        futures = {pool.submit(_rx_worker, i): i for i in range(len(rx_cfgs))}
         for future in as_completed(futures):
-            kind, idx, lib_path, ok = future.result()
-            if kind == "TX":
-                tx_lib_paths[idx] = lib_path
-                if ok:
-                    n_tx_ok += 1
-                    print(f"    TX {idx+1:>2}/{len(tx_configs)}  "
-                          f"N={tx_configs[idx].num_stages}/"
-                          f"f={tx_configs[idx].stage_ratio:.2f}/"
-                          f"β={tx_configs[idx].beta_ratio:.2f}  ✓")
-                else:
-                    print(f"    TX {idx+1:>2}/{len(tx_configs)}  FAILED")
+            idx, lib_path, ok = future.result()
+            rx_lib_paths[idx] = lib_path
+            if ok:
+                n_rx_ok += 1
+                ps, sr, beta_rx = rx_cfgs[idx][:3]
+                print(f"    RX {idx+1:>2}/{len(rx_cfgs)}  "
+                      f"ps={ps:.2f}/sr={sr:.2f}/β={beta_rx:.2f}  ✓")
             else:
-                rx_lib_paths[idx] = lib_path
-                if ok:
-                    n_rx_ok += 1
-                    ps, sr, beta_rx = rx_cfgs[idx][:3]
-                    print(f"    RX {idx+1:>2}/{len(rx_cfgs)}  "
-                          f"ps={ps:.2f}/sr={sr:.2f}/β={beta_rx:.2f}  ✓")
-                else:
-                    print(f"    RX {idx+1:>2}/{len(rx_cfgs)}  FAILED")
+                print(f"    RX {idx+1:>2}/{len(rx_cfgs)}  FAILED")
 
-    print(f"\n  [Co-opt]   TX ok: {n_tx_ok}/{len(tx_configs)}  "
-          f"RX ok: {n_rx_ok}/{len(rx_cfgs)}")
+    print(f"\n  [Co-opt]   RX ok: {n_rx_ok}/{len(rx_cfgs)}")
 
-    if n_tx_ok == 0 or n_rx_ok == 0:
-        print("  [Co-opt] ERROR: No successful Liberate runs.  Aborting.")
+    rx_luts: dict = {}
+    for idx, lib_path in rx_lib_paths.items():
+        if lib_path is None:
+            continue
+        lut = _build_rx_lookup(lib_path, target_load_pF=rx_load_pF)
+        if lut is not None:
+            rx_luts[idx] = lut
+            print(f"    RX {idx}: cap_in = {lut['cap_in_pF']*1000:.3f} fF  "
+                  f"slew_range = [{lut['index_1'][0]*1000:.1f} .. "
+                  f"{lut['index_1'][-1]*1000:.1f}] ps")
+        else:
+            print(f"    RX {idx}: failed to build lookup table from {lib_path}")
+
+    # Abort before spending any TX runs if the RX side produced nothing.
+    if not rx_luts:
+        print("  [Co-opt] ERROR: No RX lookup tables built.  Aborting.")
         return None
 
     # ------------------------------------------------------------------
-    # Phase 3 — Build lookup tables from .lib files
+    # Phase 3 — TX pool, sized and swept against the MEASURED RX caps
     # ------------------------------------------------------------------
-    print("\n  [Co-opt] Phase 3: Building lookup tables from .lib files...")
+    rx_caps_measured = sorted(lut["cap_in_pF"] for lut in rx_luts.values())
+    cap_meas_lo, cap_meas_hi = rx_caps_measured[0], rx_caps_measured[-1]
+    rx_cap_median = rx_caps_measured[len(rx_caps_measured) // 2]
+
+    # Sizing target includes the fixed RX parasitics; the Liberate load does not.
+    rx_cap_sizing_pF = rx_fixed_cap_pF + rx_cap_median
+
+    tx_configs = _gen_tx_configs(ch_shunt_cap_pF, tx_obj, n_tx_configs,
+                                 rx_cap_in_pF=rx_cap_sizing_pF,
+                                 tx_cap_in_pF=cap_in_pF_override)
+
+    # Load sweep brackets the measured caps, so every pair interpolates inside
+    # the table instead of clamping at its edge.
+    load_lo = max(1e-6, 0.9 * cap_meas_lo)
+    load_hi = max(1.1 * cap_meas_hi, load_lo * 1.2)
+    if n_tx_load_points == 1:
+        tx_load_sweep = [(load_lo + load_hi) / 2.0]
+    else:
+        tx_load_sweep = [
+            load_lo * ((load_hi / load_lo) ** (k / (n_tx_load_points - 1)))
+            for k in range(n_tx_load_points)
+        ]
+
+    cap_src = f"measured {cap_in_pF_override*1000:.3f} fF" if cap_in_pF_override else "analytical"
+    print(f"\n  [Co-opt] Phase 3: Characterising {len(tx_configs)} TX configs "
+          f"({max_parallel} parallel)...")
+    print(f"  [Co-opt]   Measured RX caps: {cap_meas_lo*1000:.3f}–{cap_meas_hi*1000:.3f} fF "
+          f"(median {rx_cap_median*1000:.3f} fF)")
+    print(f"  [Co-opt]   TX pool sized for {rx_cap_sizing_pF*1000:.1f} fF "
+          f"({rx_fixed_cap_pF*1000:.1f} fixed + {rx_cap_median*1000:.3f} device), "
+          f"TX C_in: {cap_src}")
+    print(f"  [Co-opt]   TX load sweep  : {[f'{v*1000:.3f}' for v in tx_load_sweep]} fF")
+
+    tx_lib_paths: dict = {}
+    n_tx_ok = 0
+
+    with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+        futures = {pool.submit(_tx_worker, i): i for i in range(len(tx_configs))}
+        for future in as_completed(futures):
+            idx, lib_path, ok = future.result()
+            tx_lib_paths[idx] = lib_path
+            if ok:
+                n_tx_ok += 1
+                print(f"    TX {idx+1:>2}/{len(tx_configs)}  "
+                      f"N={tx_configs[idx].num_stages}/"
+                      f"f={tx_configs[idx].stage_ratio:.2f}/"
+                      f"β={tx_configs[idx].beta_ratio:.2f}  ✓")
+            else:
+                print(f"    TX {idx+1:>2}/{len(tx_configs)}  FAILED")
+
+    print(f"\n  [Co-opt]   TX ok: {n_tx_ok}/{len(tx_configs)}")
 
     tx_luts: dict = {}
     for idx, lib_path in tx_lib_paths.items():
@@ -1179,21 +1222,8 @@ def run_co_opt(
         else:
             print(f"    TX {idx}: failed to build lookup table from {lib_path}")
 
-    rx_luts: dict = {}
-    for idx, lib_path in rx_lib_paths.items():
-        if lib_path is None:
-            continue
-        lut = _build_rx_lookup(lib_path)
-        if lut is not None:
-            rx_luts[idx] = lut
-            print(f"    RX {idx}: cap_in = {lut['cap_in_pF']*1000:.2f} fF  "
-                  f"slew_range = [{lut['index_1'][0]*1000:.1f} .. "
-                  f"{lut['index_1'][-1]*1000:.1f}] ps")
-        else:
-            print(f"    RX {idx}: failed to build lookup table from {lib_path}")
-
-    if not tx_luts or not rx_luts:
-        print("  [Co-opt] ERROR: No lookup tables built.  Aborting.")
+    if not tx_luts:
+        print("  [Co-opt] ERROR: No TX lookup tables built.  Aborting.")
         return None
 
     # ------------------------------------------------------------------
