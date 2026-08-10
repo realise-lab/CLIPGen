@@ -589,6 +589,8 @@ def _gen_txip_wrapper_scs(lane_count: int,
 
     Port order: IN_0..N-1 (4 per row)  VDD VSS  PAD_0..N-1 (4 per row)
     """
+    import area as _area
+
     lines = [".subckt txip \\"]  # opening line with continuation
 
     # IN pins — 4 per row, always continued with backslash
