@@ -1,5 +1,6 @@
 {
   "pdk": "./configs/freepdk45.json",
+  "backend": "liberate",
   "process": {
     "lib_path": "/ALL_PDK/FreePDK45/ncsu_basekit/models/hspice/tran_models/"
   },
@@ -76,6 +77,16 @@
     "slew_lower_fall": 0.2,
     "slew_upper_fall": 0.8,
     "input_slews_ns": [0.25, 0.75, 1.5],
+    "output_loads_pF": [0.0005, 0.001, 0.002, 0.004, 0.016, 0.064],
+    "tx_include_channel_rc": true
+  },
+  "charlib": {
+    "charlib_executable": "/Path/to/charlib",
+    "ngspice_executable": "/Path/to/ngspice",
+    "ngspice_library_path": "/Path/to/libngspice.so",
+    "logic_threshold_low": 0.2,
+    "logic_threshold_high": 0.8,
+    "input_slews_ns": [0.010938, 0.021875, 0.043750],
     "output_loads_pF": [0.0005, 0.001, 0.002, 0.004, 0.016, 0.064],
     "tx_include_channel_rc": true
   }

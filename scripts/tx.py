@@ -42,6 +42,27 @@ def _tx_signal_pairs_from_cfg(cfg) -> Optional[list]:
         return None
     return getattr(lay, "tx_signal_pairs", None)
 
+
+def _build_cc_pairs(lane_count: int,
+                     signal_pairs: Optional[list]) -> List[Tuple[int, int, float]]:
+    """
+    (lane_i, lane_j, scale) triples for inter-lane coupling-cap generation.
+
+    scale comes from area.signal_pair_weight (1/dist_pitches, shielded pairs
+    suppressed), or 1.0 per sequential pair when no bump map is available.
+    Shared by the Liberate wrapper (_gen_txip_wrapper_scs) and the CharLib
+    wrapper (_gen_txip_wrapper_sp) so both backends use identical pair
+    topology and scale factors.
+    """
+    import area as _area
+
+    if lane_count < 2:
+        return []
+    if signal_pairs is not None:
+        return [(sp.lane_i, sp.lane_j, _area.signal_pair_weight(sp))
+                for sp in signal_pairs]
+    return [(i, i + 1, 1.0) for i in range(lane_count - 1)]
+
 # ---------------------------------------------------------------------------
 # Result dataclass
 # ---------------------------------------------------------------------------
@@ -57,6 +78,7 @@ class TxNetlistResult:
     load_pF:              float        # external Liberate load (RX device cap when channel embedded)
     cap_in_pF:            float        # measured unit inverter input cap (pF)
     cap_in_source:        str          # "spice" or "analytical_fallback"
+    backend:              str  = "liberate"  # "liberate" or "charlib"
     channel_rc_integrated: bool = False  # True → channel RC is inside txip.scs; Liberate
                                          # TX switching power already includes channel energy
                                          # and TX delay covers full TX+channel propagation.
@@ -83,7 +105,7 @@ class TxNetlistResult:
             f"  Channel RC in netlist: {ch_rc_label}",
             f"  Inverter cap    : {self.cap_in_pF:.5f} pF  [{self.cap_in_source}]",
             f"  Inverter stages : {self.num_stages}",
-            f"  Output load     : {self.load_pF:.4f} pF  (external Liberate load)",
+            f"  Output load     : {self.load_pF:.4f} pF  (external Liberate/CharLib load)",
         ]
         for i, (wn, wp) in enumerate(self.inverter_sizes):
             lines.append(f"    Stage {i+1}: NMOS={wn:.4f}u  PMOS={wp:.4f}u")
@@ -223,6 +245,94 @@ CL out 0 1f
                     cap_pF = float(parts[1].strip()) * 1e12
                     break
     return cap_pF
+
+
+def _measure_inv_cap_ngspice(
+    lib_path:        str,
+    lib_corner:      str,
+    w_n_um:          float,
+    w_p_um:          float,
+    l_um:            float,
+    nf:              int,
+    vdd:             float,
+    nmos_name:       str,
+    pmos_name:       str,
+    work_dir:        str,
+    ngspice_exe:     str = "ngspice",
+    temp:            float = 25,
+    spec:            Optional[DeviceSpec] = None,
+    model_include_format: str = "spice_lib",
+) -> Optional[float]:
+    """
+    Measure unit inverter input capacitance via ngspice batch simulation.
+
+    Uses the same Q/V method as _measure_inv_cap_spice().  Runs ngspice -b
+    and parses .meas results from stdout.  Returns capacitance in pF, or
+    None if the simulation fails or the result cannot be parsed.
+    """
+    cap_dir  = os.path.join(work_dir, "inverter_cap")
+    os.makedirs(cap_dir, exist_ok=True)
+    filename = "inverter_capacitance.sp"
+
+    if spec is None:
+        spec = DeviceSpec()
+
+    model_header = _gen_model_sp(lib_path, lib_corner, None,
+                                 fmt=model_include_format,
+                                 finger_mode="m").rstrip()
+    # ngspice does not understand the Spectre 'simulator lang' directive
+    model_header = re.sub(r'^\s*simulator\s+lang\s*=.*$', '', model_header,
+                          flags=re.MULTILINE)
+
+    if spec.is_finfet:
+        nfin_n = spec.w_to_nfin(w_n_um)
+        nfin_p = spec.w_to_nfin(w_p_um)
+        l_nm   = spec.l_nm()
+        nmos_inst = f'xnm1 out in 0 0 {nmos_name} L={l_nm}n nfin={nfin_n}'
+        pmos_inst = f'xpm1 out in VDD VDD {pmos_name} L={l_nm}n nfin={nfin_p}'
+    else:
+        nf_tok = f' nf={nf}' if spec.include_nf else ''
+        nmos_inst = f'xnm1 out in 0 0 {nmos_name} w={w_n_um}u l={l_um}u{nf_tok}'
+        pmos_inst = f'xpm1 out in VDD VDD {pmos_name} w={w_p_um}u l={l_um}u{nf_tok}'
+
+    netlist = f"""\
+Inverter Input Capacitance Measurement - Q/V Method
+{model_header}
+.option temp={temp}
+VDD VDD 0 DC {vdd}
+VIN in_source 0 PULSE(0 {vdd} 200p 50p 50p 500p 1000p)
+VMEAS in_source in 0
+{nmos_inst}
+{pmos_inst}
+CL out 0 1f
+.tran 0.1p 1500p
+.measure tran q_rise_edge integ i(VMEAS) from=200p to=300p
+.measure tran c_in_rise param='abs(q_rise_edge)/{vdd}'
+.measure tran q_fall_edge integ i(VMEAS) from=700p to=800p
+.measure tran c_in_fall param='abs(q_fall_edge)/{vdd}'
+.measure tran c_in_avg param='(c_in_rise+c_in_fall)/2'
+.end
+"""
+
+    netlist_path = os.path.join(cap_dir, filename)
+    with open(netlist_path, "w") as f:
+        f.write(netlist)
+
+    result = subprocess.run(
+        [ngspice_exe, "-b", filename],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        cwd=cap_dir,
+    )
+    if result.returncode != 0:
+        return None
+
+    output = result.stdout.decode("utf-8", errors="replace")
+    for line in output.splitlines():
+        m = re.match(r'\s*c_in_avg\s*=\s*([\d.eE+\-]+)', line, re.IGNORECASE)
+        if m:
+            return float(m.group(1)) * 1e12
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +488,13 @@ _FREEPDK45_FLAVORS = (
 )
 
 
-def _freepdk45_model_sp(lib_path: str, lib_corner: str) -> str:
-    """Return FreePDK45 model-include text (SPICE-lang PTM models + wrappers)."""
+def _freepdk45_model_sp(lib_path: str, lib_corner: str,
+                        finger_mode: str = "nf") -> str:
+    """Return FreePDK45 model-include text (SPICE-lang PTM models + wrappers).
+
+    finger_mode picks the wrapper's finger parameter: "nf" for Spectre/Liberate,
+    "m" for ngspice/CharLib.  Equivalent while nf=1; they differ once nf>1.
+    """
     corner = lib_corner or "nom"
     models_dir = os.path.join(lib_path, f"models_{corner}")
     lines = [
@@ -397,14 +512,15 @@ def _freepdk45_model_sp(lib_path: str, lib_corner: str) -> str:
     ]
     for sub, model in _FREEPDK45_FLAVORS:
         lines.append(f".subckt {sub} d g s b w=0.1u l=0.05u nf=1")
-        lines.append(f"M0 d g s b {model} w=w l=l nf=nf")
+        lines.append(f"M0 d g s b {model} w=w l=l {finger_mode}=nf")
         lines.append(f".ends {sub}")
     return "\n".join(lines) + "\n"
 
 
 def _gen_model_sp(lib_path: str, lib_corner: str,
                   lib_corner2: Optional[str] = None,
-                  fmt: str = "spice_lib") -> str:
+                  fmt: str = "spice_lib",
+                  finger_mode: str = "nf") -> str:
     """Return the model-include (model.sp) text for the configured PDK.
 
     The format is chosen by ``cfg.process.model_include_format`` (``fmt``):
@@ -414,7 +530,7 @@ def _gen_model_sp(lib_path: str, lib_corner: str,
     No foundry-specific strings appear here; everything comes from the config.
     """
     if fmt == "hspice_ptm":
-        return _freepdk45_model_sp(lib_path, lib_corner)
+        return _freepdk45_model_sp(lib_path, lib_corner, finger_mode=finger_mode)
     if fmt == "spectre_include":
         # Spectre mixed-mode: include the model file + allModels.scs alongside it,
         # then switch back to SPICE language for Liberate.
@@ -509,16 +625,7 @@ def _gen_txip_wrapper_scs(lane_count: int,
 
     # ---- Build coupling pair list ----
     # Each entry: (lane_i, lane_j, scale_factor)
-    import area as _area
-    cc_pairs = []
-    if use_coupling_cap and lane_count >= 2:
-        if signal_pairs is not None:
-            for sp in signal_pairs:
-                cc_pairs.append((sp.lane_i, sp.lane_j, _area.signal_pair_weight(sp)))
-        else:
-            # Sequential fallback (no bump map)
-            for i in range(lane_count - 1):
-                cc_pairs.append((i, i + 1, 1.0))
+    cc_pairs = _build_cc_pairs(lane_count, signal_pairs) if use_coupling_cap else []
 
     # Single-lane co_opt: no neighbour exists, so the coupling caps are lumped
     # to VSS at the mean per-lane weight.  Aggressors are quiescent during an
@@ -1033,10 +1140,504 @@ define_leakage -when "{leakage_high_cond}" txip
 
 
 # ---------------------------------------------------------------------------
-# TX-only (TX+EQ, no channel) Liberate run
+# CharLib file generators
+# ---------------------------------------------------------------------------
+
+def _gen_txip_sp(
+    lane_count:  int,
+    inv_sizes:   List[Tuple[float, float]],   # [(w_n_um, w_p_um), ...] per stage
+    use_eq:      bool,
+    R_eq_ohm:    float,
+    C_eq_fF:     float,
+    l_um:        float,
+    nmos_name:   str,
+    pmos_name:   str,
+    nf:          int,
+    spec:        Optional[DeviceSpec] = None,
+    w_max_um:    float = 900.0,
+    nf_auto:     bool = False,
+) -> str:
+    """
+    Generate a plain SPICE netlist for the TX cell (no channel RC).
+
+    Produces two subckts:
+      .subckt tx IN VDD VSS TXPAD   — unit driver + optional EQ network
+      .subckt txip IN_0…N-1 PAD_0…N-1 VDD VSS — N-lane wrapper
+
+    When nf_auto=True, gate fingers are split to ~1μm per finger so that the
+    BSIM4 gate resistance (rshg * W_finger / (3*L)) stays below ~3ohm, avoiding
+    numerical stiffness in transient simulations (CharLib backend only).
+    """
+    if spec is None:
+        spec = DeviceSpec()
+
+    num_stages = len(inv_sizes)
+    lines = ["* TX unit driver + N-lane wrapper — generated by CLIPGen",
+             "* simulator lang=spice",
+             ""]
+    lines.append(".subckt tx IN VDD VSS TXPAD")
+
+    for s, (w_n, w_p) in enumerate(inv_sizes):
+        in_node  = "IN"   if s == 0 else f"out{s}"
+        out_node = f"out{s + 1}" if s < num_stages - 1 else "eq_in"
+        if nf_auto and not spec.is_finfet:
+            nf_n = max(1, math.ceil(w_n))
+            nf_p = max(1, math.ceil(w_p))
+            _append_mos(lines, "n", s + 1, out_node, in_node, w_n / nf_n, l_um,
+                        nf_n, nmos_name, w_max_um, spec=spec)
+            _append_mos(lines, "p", s + 1, out_node, in_node, w_p / nf_p, l_um,
+                        nf_p, pmos_name, w_max_um, spec=spec)
+        else:
+            _append_mos(lines, "n", s + 1, out_node, in_node, w_n, l_um, nf,
+                        nmos_name, w_max_um, spec=spec)
+            _append_mos(lines, "p", s + 1, out_node, in_node, w_p, l_um, nf,
+                        pmos_name, w_max_um, spec=spec)
+
+    if use_eq:
+        lines.append(f"Req eq_in TXPAD {R_eq_ohm:.4f}")
+        lines.append(f"Ceq TXPAD VSS {C_eq_fF:.4f}f")
+    else:
+        lines.append("Req eq_in TXPAD 0.001")
+        lines.append("Ceq TXPAD VSS 1e-30")
+
+    lines += [".ends tx", ""]
+
+    in_pins  = [f"IN_{i}"  for i in range(lane_count)]
+    pad_pins = [f"PAD_{i}" for i in range(lane_count)]
+    port_str = " ".join(in_pins) + " " + " ".join(pad_pins) + " VDD VSS"
+    lines.append(f".subckt txip {port_str}")
+    for i in range(lane_count):
+        lines.append(f"xtx{i} IN_{i} VDD VSS PAD_{i} tx")
+    lines += [".ends txip", ""]
+
+    return "\n".join(lines)
+
+
+def _gen_tx_driver_subckt_sp(
+    name:      str,
+    inv_sizes: List[Tuple[float, float]],
+    use_eq:    bool,
+    R_eq_ohm:  float,
+    C_eq_fF:   float,
+    l_um:      float,
+    nmos_name: str,
+    pmos_name: str,
+    nf:        int,
+    spec:      DeviceSpec,
+    w_max_um:  float,
+    nf_auto:   bool,
+) -> List[str]:
+    """Return '.subckt {name} IN VDD VSS TXPAD ... .ends {name}' — the inverter
+    chain + EQ only, stopping at the pad node (no channel). Mirrors Liberate's
+    driver-only '.subckt tx in VDD VSS txpad'."""
+    num_stages = len(inv_sizes)
+    lines = [f".subckt {name} IN VDD VSS TXPAD"]
+
+    for s, (w_n, w_p) in enumerate(inv_sizes):
+        in_node  = "IN"   if s == 0 else f"out{s}"
+        out_node = f"out{s + 1}" if s < num_stages - 1 else "eq_in"
+        if nf_auto and not spec.is_finfet:
+            nf_n = max(1, math.ceil(w_n))
+            nf_p = max(1, math.ceil(w_p))
+            _append_mos(lines, "n", s + 1, out_node, in_node, w_n / nf_n, l_um,
+                        nf_n, nmos_name, w_max_um, spec=spec)
+            _append_mos(lines, "p", s + 1, out_node, in_node, w_p / nf_p, l_um,
+                        nf_p, pmos_name, w_max_um, spec=spec)
+        else:
+            _append_mos(lines, "n", s + 1, out_node, in_node, w_n, l_um, nf,
+                        nmos_name, w_max_um, spec=spec)
+            _append_mos(lines, "p", s + 1, out_node, in_node, w_p, l_um, nf,
+                        pmos_name, w_max_um, spec=spec)
+
+    if use_eq:
+        lines.append(f"Req eq_in TXPAD {R_eq_ohm:.4f}")
+        lines.append(f"Ceq TXPAD VSS {C_eq_fF:.4f}f")
+    else:
+        lines.append("Req eq_in TXPAD 0.001")
+        lines.append("Ceq TXPAD VSS 1e-30")
+
+    lines += [f".ends {name}", ""]
+    return lines
+
+
+def _gen_channel_subckt_sp(
+    name: str,
+    ch_result,
+    include_rx_bump_pad: bool,
+) -> List[str]:
+    """Return '.subckt {name} TXPAD n_bump n_ipad_tx n_tr0 n_tr1 n_tr2 n_tr3
+    [n_ipad n_rxbump] RX_IN VSS ... .ends {name}' — the channel Pi-ladder with
+    every internal node exposed as a port.
+
+    Values match the Spectre parameter substitution in the Liberate template:
+      trace split into 3 equal R segments and Pi-ladder shunt caps
+      (C_near = C_far = trace_C_fF/6; C_mid1 = C_mid2 = trace_C_fF/3).
+      TX and RX sides reuse the same single chip-pad/bump/interposer-pad/ESD
+      parameters (pad_chiplet_*, bump_*, pad_interposer_*, esd_C_fF) from
+      ch_result — the channel model treats both ends of the link as
+      physically symmetric, so each set of values is applied once per end.
+    """
+    port_str = "TXPAD n_bump n_ipad_tx n_tr0 n_tr1 n_tr2 n_tr3"
+    if include_rx_bump_pad:
+        port_str += " n_ipad n_rxbump"
+    port_str += " RX_IN VSS"
+    lines = [f".subckt {name} {port_str}"]
+
+    # TX chiplet pad + TX-side ESD clamp (both shunt at TXPAD)
+    lines.append(f"Cpad_chip TXPAD VSS {ch_result.pad_chiplet_C_fF:.4f}f")
+    lines.append(f"Cesd TXPAD VSS {ch_result.esd_C_fF:.4f}f")
+
+    # TX chiplet pad series resistance
+    lines.append(f"Rpad_chip TXPAD n_bump {ch_result.pad_chiplet_R_ohm:.6f}")
+
+    # TX bump
+    lines.append(f"Cbump n_bump VSS {ch_result.bump_C_fF:.4f}f")
+    lines.append(f"Rbump n_bump n_ipad_tx {ch_result.bump_R_ohm:.6f}")
+
+    # TX interposer pad
+    lines.append(f"Cpad_ipos_tx n_ipad_tx VSS {ch_result.pad_interposer_C_fF:.4f}f")
+    lines.append(f"Rpad_ipos_tx n_ipad_tx n_tr0 {ch_result.pad_interposer_R_ohm:.6f}")
+
+    # Trace Pi-ladder: near shunt + 3 R–C segments + far shunt
+    lines.append(f"Ctr_near n_tr0 VSS {ch_result.trace_C_fF / 6.0:.4f}f")
+    lines.append(f"Rtr1 n_tr0 n_tr1 {ch_result.trace_R_ohm / 3.0:.6f}")
+    lines.append(f"Ctr1 n_tr1 VSS {ch_result.trace_C_fF / 3.0:.4f}f")
+    lines.append(f"Rtr2 n_tr1 n_tr2 {ch_result.trace_R_ohm / 3.0:.6f}")
+    lines.append(f"Ctr2 n_tr2 VSS {ch_result.trace_C_fF / 3.0:.4f}f")
+    lines.append(f"Rtr3 n_tr2 n_tr3 {ch_result.trace_R_ohm / 3.0:.6f}")
+    lines.append(f"Ctr_far n_tr3 VSS {ch_result.trace_C_fF / 6.0:.4f}f")
+
+    # RX interposer pad → either terminates at RX_IN or continues through RX bump/pad
+    if include_rx_bump_pad:
+        lines.append(f"Rpad_ipos n_tr3 n_ipad {ch_result.pad_interposer_R_ohm:.6f}")
+        lines.append(f"Cpad_ipos n_ipad VSS {ch_result.pad_interposer_C_fF:.4f}f")
+        # RX bump
+        lines.append(f"Rrx_bump n_ipad n_rxbump {ch_result.bump_R_ohm:.6f}")
+        lines.append(f"Crx_bump n_rxbump VSS {ch_result.bump_C_fF:.4f}f")
+        # RX chiplet pad → connects to output node
+        lines.append(f"Rrx_pad n_rxbump RX_IN {ch_result.pad_chiplet_R_ohm:.6f}")
+        lines.append(f"Crx_pad RX_IN VSS {ch_result.pad_chiplet_C_fF:.4f}f")
+    else:
+        lines.append(f"Rpad_ipos n_tr3 RX_IN {ch_result.pad_interposer_R_ohm:.6f}")
+        lines.append(f"Cpad_ipos RX_IN VSS {ch_result.pad_interposer_C_fF:.4f}f")
+
+    # RX ESD clamp at output node (always present)
+    lines.append(f"Crx_esd RX_IN VSS {ch_result.esd_C_fF:.4f}f")
+
+    lines += [f".ends {name}", ""]
+    return lines
+
+
+def _gen_txip_wrapper_sp(
+    lane_count:          int,
+    include_rx_bump_pad: bool,
+    cc_enabled:          bool,
+    cc_ratio_trace:      float,
+    cc_ratio_pad:        float,
+    signal_pairs:        Optional[list],
+    ch_result,
+    driver_name:         str = "tx",
+    channel_name:        str = "channel",
+) -> List[str]:
+    """Return '.subckt txip ... .ends txip' - per-lane driver+channel instances
+    stitched together with inter-lane Cc_* coupling capacitors. Structural
+    port of _gen_txip_wrapper_scs (the Liberate wrapper) to plain SPICE: same
+    subckt shape, node names, and coupling-cap naming/placement, with the
+    conditional-value ternary expressions Liberate's reusable Spectre template
+    needs replaced by literal baked values, since CharLib regenerates a fresh
+    netlist per run rather than reusing one template across run modes.
+    """
+    lines = []
+    in_pins  = [f"IN_{i}"  for i in range(lane_count)]
+    pad_pins = [f"PAD_{i}" for i in range(lane_count)]
+    lines.append(f".subckt txip {' '.join(in_pins)} {' '.join(pad_pins)} VDD VSS")
+    lines.append("")
+
+    lines.append("* ---- TX drivers (driver + EQ, one per lane) ----")
+    for i in range(lane_count):
+        lines.append(f"xtx{i} IN_{i} VDD VSS v{i}_txpad {driver_name}")
+
+    lines.append("")
+    lines.append("* ---- Per-lane channel instances ----")
+    for i in range(lane_count):
+        ch_ports = (f"v{i}_txpad v{i}_bump v{i}_ipad_tx "
+                    f"v{i}_tr0 v{i}_tr1 v{i}_tr2 v{i}_tr3")
+        if include_rx_bump_pad:
+            ch_ports += f" v{i}_ipad v{i}_rxbump"
+        lines.append(f"xch{i} {ch_ports} PAD_{i} VSS {channel_name}")
+
+    if cc_enabled and lane_count >= 2:
+        cc_pairs = _build_cc_pairs(lane_count, signal_pairs)
+        # (prefix, node suffix, ratio, C value) — matches Liberate's
+        # coupling_specs table (see _gen_txip_wrapper_scs) exactly. "ipad" is
+        # CharLib's name for the RX-interposer-pad node — Liberate's
+        # Cc_rxbump target — NOT CharLib's own "n_rxbump" node (see the node
+        # correspondence note in _gen_channel_subckt_sp).
+        node_specs = [
+            ("Cc_ipad_tx", "ipad_tx", cc_ratio_pad,   ch_result.pad_interposer_C_fF),
+            ("Cc_tr_near", "tr0",     cc_ratio_trace, ch_result.trace_C_fF / 6.0),
+            ("Cc_tr1",     "tr1",     cc_ratio_trace, ch_result.trace_C_fF / 3.0),
+            ("Cc_tr2",     "tr2",     cc_ratio_trace, ch_result.trace_C_fF / 3.0),
+            ("Cc_tr_far",  "tr3",     cc_ratio_trace, ch_result.trace_C_fF / 6.0),
+        ]
+        if include_rx_bump_pad:
+            node_specs.append(
+                ("Cc_rxbump", "ipad", cc_ratio_pad, ch_result.pad_interposer_C_fF))
+
+        lines.append("")
+        lines.append(
+            f"* ---- Inter-lane coupling capacitance ({len(cc_pairs)} pairs) ----")
+        for prefix, nsfx, ratio, c_val in node_specs:
+            for li, lj, scale in cc_pairs:
+                val = scale * ratio * c_val
+                lines.append(f"{prefix}_{li}_{lj} v{li}_{nsfx} v{lj}_{nsfx} {val:.4f}f")
+
+    lines += [".ends txip", ""]
+    return lines
+
+
+def _gen_txip_sp_with_channel(
+    lane_count:          int,
+    inv_sizes:           List[Tuple[float, float]],
+    use_eq:              bool,
+    R_eq_ohm:            float,
+    C_eq_fF:             float,
+    l_um:                float,
+    nmos_name:           str,
+    pmos_name:           str,
+    nf:                  int,
+    ch_result,
+    include_rx_bump_pad: bool,
+    spec:                Optional[DeviceSpec] = None,
+    w_max_um:            float = 900.0,
+    nf_auto:             bool = False,
+    cc_enabled:          bool = False,
+    cc_ratio_trace:      float = 0.4,
+    cc_ratio_pad:        float = 0.2,
+    signal_pairs:        Optional[list] = None,
+) -> str:
+    """
+    Generate a SPICE netlist for the TX cell with the channel Pi-ladder,
+    a driver-only subckt, a channel subckt with every internal node exposed
+    as a port, and a wrapper that instantiates both per lane and (when
+    cc_enabled) bridges adjacent lanes' channel nodes with coupling capacitors.
+    See _gen_tx_driver_subckt_sp / _gen_channel_subckt_sp / _gen_txip_wrapper_sp.
+    """
+    if spec is None:
+        spec = DeviceSpec()
+
+    lines = ["* TX unit driver + channel RC + N-lane wrapper — generated by CLIPGen",
+             "* simulator lang=spice",
+             ""]
+    lines += _gen_tx_driver_subckt_sp("tx", inv_sizes, use_eq, R_eq_ohm, C_eq_fF,
+                                       l_um, nmos_name, pmos_name, nf, spec,
+                                       w_max_um, nf_auto)
+    lines += _gen_channel_subckt_sp("channel", ch_result, include_rx_bump_pad)
+    lines += _gen_txip_wrapper_sp(lane_count, include_rx_bump_pad, cc_enabled,
+                                   cc_ratio_trace, cc_ratio_pad, signal_pairs,
+                                   ch_result)
+
+    return "\n".join(lines)
+
+
+def _gen_charlib_yaml(
+    lib_name:        str,
+    results_dir:     str,
+    netlist_path:    str,
+    model_path:      str,
+    input_slews_ns:  list,
+    output_loads_pF: list,
+    vdd:             float,
+    temp:            float,
+    lane_count:      int,
+    cell_name:       str = "txip",
+    logic_threshold_low:  float = 0.2,
+    logic_threshold_high: float = 0.8,
+) -> str:
+    """Generate a CharLib YAML configuration for the tx or txip cell."""
+    if cell_name == "tx":
+        in_pins  = ["IN"]
+        pad_pins = ["TXPAD"]
+        funcs    = ["TXPAD = IN"]
+    else:
+        in_pins  = [f"IN_{i}"  for i in range(lane_count)]
+        pad_pins = [f"PAD_{i}" for i in range(lane_count)]
+        funcs    = [f"PAD_{i} = IN_{i}" for i in range(lane_count)]
+
+    slew_str  = "[" + ", ".join(str(s) for s in input_slews_ns)  + "]"
+    load_str  = "[" + ", ".join(str(l) for l in output_loads_pF) + "]"
+    in_str    = "[" + ", ".join(in_pins)  + "]"
+    out_str   = "[" + ", ".join(pad_pins) + "]"
+    func_str  = "[" + ", ".join(f'"{f}"' for f in funcs) + "]"
+
+    return f"""\
+settings:
+  lib_name: {lib_name}
+  results_dir: {results_dir}
+  units:
+    leakage_power: nW
+    energy: pJ
+  named_nodes:
+    primary_power:
+      name: VDD
+      voltage: {vdd}
+    primary_ground:
+      name: VSS
+      voltage: 0.0
+    nwell:
+      name: VNW
+      voltage: {vdd}
+    pwell:
+      name: VPW
+      voltage: 0.0
+  logic_thresholds:
+    low: {logic_threshold_low}
+    high: {logic_threshold_high}
+  temperature: {temp}
+  cell_defaults:
+    netlist: {netlist_path}
+    models:
+      - {model_path}
+    data_slews: {slew_str}
+    loads: {load_str}
+    plots: none
+  simulation:
+    backend: ngspice-shared
+    combinational_leakage_procedure: combinational_leakage
+    combinational_dynamic_power_procedure: combinational_dynamic_power_charge_corrected
+    input_capacitance_procedure: charge_integration
+  debug: false
+
+cells:
+  {cell_name}:
+    inputs: {in_str}
+    outputs: {out_str}
+    functions: {func_str}
+"""
+
+
+# ---------------------------------------------------------------------------
+# TX-only (TX+EQ, no channel) run
 # ---------------------------------------------------------------------------
 
 def gen_tx_only_run(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
+                    run_dir: str,
+                    rx_cap_in_pF: Optional[float] = None) -> TxNetlistResult:
+    """Dispatch to the selected backend."""
+    if cfg.backend == "charlib":
+        return _gen_tx_only_run_charlib(cfg, ch_result, eq_result, tx_result,
+                                        run_dir, rx_cap_in_pF=rx_cap_in_pF)
+    return _gen_tx_only_run_liberate(cfg, ch_result, eq_result, tx_result,
+                                     run_dir, rx_cap_in_pF=rx_cap_in_pF)
+
+
+def _gen_tx_only_run_charlib(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
+                             run_dir: str,
+                             rx_cap_in_pF: Optional[float] = None) -> TxNetlistResult:
+    """
+    CharLib backend: run the TX+EQ-only ("no channel") characterization.
+
+    This produces a direct measurement of TX-only propagation delay and
+    output slew, without the channel RC ladder. The result is used together
+    with the RX delay to form the UCIe TX+RX latency constraint (excluding
+    channel). Mirrors _gen_tx_only_run_liberate.
+
+    Skips silently (no-op) if channel_rc_integrated is False, because the
+    regular TX CharLib run (tx/, from _gen_netlist_charlib) already IS the
+    no-channel characterization in that case.
+    """
+    if not tx_result.channel_rc_integrated:
+        return tx_result
+
+    tx   = cfg.transistor
+    cl   = cfg.charlib
+    proc = cfg.process
+
+    tx_only_dir = os.path.join(run_dir, "tx_only")
+    os.makedirs(tx_only_dir, exist_ok=True)
+    tx_result.tx_only_dir = tx_only_dir
+
+    rx_load_pF = rx_cap_in_pF if rx_cap_in_pF is not None else cl.output_loads_pF[0]
+    rx_load_scalar = rx_load_pF[0] if isinstance(rx_load_pF, (list, tuple)) else rx_load_pF
+    print(f"  [TX-only/charlib] Using load: {rx_load_scalar:.5f} pF")
+
+    sp_text = _gen_txip_sp(
+        lane_count  = cfg.link.lane_count,
+        inv_sizes   = tx_result.inverter_sizes,
+        use_eq      = tx_result.use_equalization,
+        R_eq_ohm    = tx_result.R_eq_ohm,
+        C_eq_fF     = tx_result.C_eq_fF,
+        l_um        = tx.l_um,
+        nmos_name   = tx.nmos_name,
+        pmos_name   = tx.pmos_name,
+        nf          = tx.nf,
+        spec        = DeviceSpec.from_cfg(cfg),
+        w_max_um    = tx.w_max_um,
+        nf_auto     = True,
+    )
+    _write(tx_only_dir, "txip.sp", sp_text)
+
+    model_text = _gen_model_sp(proc.lib_path, proc.lib_corner,
+                               getattr(proc, 'lib_corner2', None),
+                               fmt=proc.model_include_format,
+                               finger_mode="m")
+    model_text = re.sub(r'^\s*simulator\s+lang\s*=.*$', '', model_text,
+                        flags=re.MULTILINE)
+    _write(tx_only_dir, "model.sp", model_text)
+
+    yaml_text = _gen_charlib_yaml(
+        lib_name        = "txip_only_nldm",
+        results_dir     = "LIBRARY",
+        netlist_path    = "txip.sp",
+        model_path      = "model.sp",
+        input_slews_ns  = cl.input_slews_ns,
+        output_loads_pF = [rx_load_scalar],
+        vdd             = proc.vdd,
+        temp            = proc.temp,
+        lane_count      = cfg.link.lane_count,
+        logic_threshold_low  = cl.logic_threshold_low,
+        logic_threshold_high = cl.logic_threshold_high,
+    )
+    _write(tx_only_dir, "charlib_only.yaml", yaml_text)
+
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env["NGSPICE_LIBRARY_PATH"] = cl.ngspice_library_path
+
+    print(f"  [TX-only/charlib] Running CharLib in {tx_only_dir} ...")
+    proc_only = subprocess.run(
+        [cl.charlib_executable, "run", "charlib_only.yaml"],
+        cwd=tx_only_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+    )
+    print(proc_only.stdout)
+    if proc_only.returncode != 0:
+        raise RuntimeError(
+            f"[TX-only/charlib] CharLib failed with exit code {proc_only.returncode} "
+            f"in {tx_only_dir}"
+        )
+    print("  [TX-only/charlib] CharLib complete.")
+
+    # Parse TX-only delay and slew straight from the .lib file (CharLib runs
+    # have no DATASHEET, unlike Liberate's _parse_tx_only_results source).
+    import lib_parser
+    lib_path = os.path.join(tx_only_dir, "LIBRARY", "txip_only_nldm.lib")
+    try:
+        timing = lib_parser.parse_lib_timing(lib_path)
+        tx_result.tx_only_delay_rr_ns = timing.get("avg_cell_rise_ns", 0.0)
+        tx_result.tx_only_delay_ff_ns = timing.get("avg_cell_fall_ns", 0.0)
+        tx_result.tx_only_slew_rr_ns  = timing.get("avg_rise_transition_ns", 0.0)
+        tx_result.tx_only_slew_ff_ns  = timing.get("avg_fall_transition_ns", 0.0)
+    except Exception as e:
+        warnings.warn(f"[TX-only/charlib] failed to parse .lib timing: {e}")
+
+    return tx_result
+
+
+def _gen_tx_only_run_liberate(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
                     run_dir: str,
                     rx_cap_in_pF: Optional[float] = None) -> TxNetlistResult:
     """
@@ -1212,6 +1813,114 @@ def _parse_tx_only_results(tx_result: TxNetlistResult, ds_path: str,
 def gen_tx_channel_run(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
                        run_dir: str,
                        rx_cap_in_pF: Optional[float] = None) -> TxNetlistResult:
+    """Dispatch to the selected backend."""
+    if cfg.backend == "charlib":
+        return _gen_tx_channel_run_charlib(cfg, ch_result, eq_result, tx_result,
+                                           run_dir, rx_cap_in_pF=rx_cap_in_pF)
+    return _gen_tx_channel_run_liberate(cfg, ch_result, eq_result, tx_result,
+                                        run_dir, rx_cap_in_pF=rx_cap_in_pF)
+
+
+def _gen_tx_channel_run_charlib(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
+                                run_dir: str,
+                                rx_cap_in_pF: Optional[float] = None) -> TxNetlistResult:
+    """
+    CharLib backend: run the TX+channel ("no RX bump/pad") characterization.
+
+    Characterizes TX gate + EQ + channel Pi-ladder (TX bump, trace, interposer pad,
+    RX ESD cap). The external load is the RX device input cap. Switching energy
+    from this run minus the TX-only run (tx_only/, from _gen_tx_only_run_charlib)
+    gives the channel dissipation.
+
+    Written to run_dir/tx_channel/. Mirrors _gen_tx_channel_run_liberate, including
+    the channel_rc_integrated gate. On return, tx_result.tx_channel_dir is set.
+    """
+    if not tx_result.channel_rc_integrated:
+        return tx_result
+
+    tx   = cfg.transistor
+    cl   = cfg.charlib
+    proc = cfg.process
+
+    rx_load_pF = rx_cap_in_pF if rx_cap_in_pF is not None else cl.output_loads_pF[0]
+
+    model_text = _gen_model_sp(proc.lib_path, proc.lib_corner,
+                               getattr(proc, 'lib_corner2', None),
+                               fmt=proc.model_include_format,
+                               finger_mode="m")
+    model_text = re.sub(r'^\s*simulator\s+lang\s*=.*$', '', model_text,
+                        flags=re.MULTILINE)
+
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env["NGSPICE_LIBRARY_PATH"] = cl.ngspice_library_path
+
+    # TX + channel Pi-ladder, no RX bump/pad.
+    tx_channel_dir = os.path.join(run_dir, "tx_channel")
+    os.makedirs(tx_channel_dir, exist_ok=True)
+
+    cc_enabled, cc_ratio_trace, cc_ratio_pad = _coupling_cap_from_cfg(cfg)
+    signal_pairs = _tx_signal_pairs_from_cfg(cfg)
+
+    _write(tx_channel_dir, "txip_ch.sp", _gen_txip_sp_with_channel(
+        lane_count          = cfg.link.lane_count,
+        inv_sizes           = tx_result.inverter_sizes,
+        use_eq              = tx_result.use_equalization,
+        R_eq_ohm            = tx_result.R_eq_ohm,
+        C_eq_fF             = tx_result.C_eq_fF,
+        l_um                = tx.l_um,
+        nmos_name           = tx.nmos_name,
+        pmos_name           = tx.pmos_name,
+        nf                  = tx.nf,
+        ch_result           = ch_result,
+        spec                = DeviceSpec.from_cfg(cfg),
+        w_max_um            = tx.w_max_um,
+        nf_auto             = True,
+        include_rx_bump_pad = False,
+        cc_enabled          = cc_enabled,
+        cc_ratio_trace      = cc_ratio_trace,
+        cc_ratio_pad        = cc_ratio_pad,
+        signal_pairs        = signal_pairs,
+    ))
+    _write(tx_channel_dir, "model.sp", model_text)
+    _write(tx_channel_dir, "charlib_ch.yaml", _gen_charlib_yaml(
+        lib_name        = "txip_ch_nldm",
+        results_dir     = "LIBRARY",
+        netlist_path    = "txip_ch.sp",
+        model_path      = "model.sp",
+        input_slews_ns  = cl.input_slews_ns,
+        output_loads_pF = [rx_load_pF],
+        vdd             = proc.vdd,
+        temp            = proc.temp,
+        lane_count      = cfg.link.lane_count,
+        logic_threshold_low  = cl.logic_threshold_low,
+        logic_threshold_high = cl.logic_threshold_high,
+    ))
+
+    print(f"  [TX+channel/charlib] Running CharLib in {tx_channel_dir} ...")
+    proc_ch = subprocess.run(
+        [cl.charlib_executable, "run", "charlib_ch.yaml"],
+        cwd=tx_channel_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+    )
+    print(proc_ch.stdout)
+    if proc_ch.returncode != 0:
+        raise RuntimeError(
+            f"[TX+channel/charlib] CharLib failed with exit code {proc_ch.returncode} "
+            f"in {tx_channel_dir}"
+        )
+    print("  [TX+channel/charlib] CharLib complete.")
+
+    tx_result.tx_channel_dir = tx_channel_dir
+    return tx_result
+
+
+def _gen_tx_channel_run_liberate(cfg, ch_result, eq_result, tx_result: TxNetlistResult,
+                       run_dir: str,
+                       rx_cap_in_pF: Optional[float] = None) -> TxNetlistResult:
     """
     Run a Liberate characterization with TX+EQ+channel but WITHOUT the RX
     bump and chiplet pad RC (rx_pad_bump_rc=0).
@@ -1366,6 +2075,232 @@ def _parse_tx_channel_results(tx_result: TxNetlistResult, ds_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 def gen_netlist(cfg, ch_result, eq_result, run_dir: str,
+               rx_cap_in_pF=None,
+               tx_sizing_result=None,
+               cap_in_pF_override: Optional[float] = None,
+               cc_weight_lumped: Optional[float] = None) -> TxNetlistResult:
+    """Dispatch to the selected backend."""
+    if cfg.backend == "charlib":
+        # cc_weight_lumped (single-lane co_opt lumped coupling) is not yet
+        # supported by the CharLib netlist generator.
+        return _gen_netlist_charlib(cfg, ch_result, eq_result, run_dir,
+                                    rx_cap_in_pF=rx_cap_in_pF,
+                                    tx_sizing_result=tx_sizing_result,
+                                    cap_in_pF_override=cap_in_pF_override)
+    return _gen_netlist_liberate(cfg, ch_result, eq_result, run_dir,
+                                 rx_cap_in_pF=rx_cap_in_pF,
+                                 tx_sizing_result=tx_sizing_result,
+                                 cap_in_pF_override=cap_in_pF_override,
+                                 cc_weight_lumped=cc_weight_lumped)
+
+
+def _gen_netlist_charlib(cfg, ch_result, eq_result, run_dir: str,
+                          rx_cap_in_pF=None,
+                          tx_sizing_result=None,
+                          cap_in_pF_override: Optional[float] = None) -> TxNetlistResult:
+    """
+    CharLib + ngspice backend: 
+    1. ngspice Q/V input cap simulation
+    2. Chain sizing
+    3. Write netlist
+    4. Write model.sp
+    5. Write CharLib YAML
+    6. Run CharLib
+    7. Return results
+    """
+    tx   = cfg.transistor
+    cl   = cfg.charlib
+    proc = cfg.process
+
+    tx_dir = os.path.join(run_dir, "tx")
+    os.makedirs(tx_dir, exist_ok=True)
+
+    # 1. Measure unit inverter input cap via ngspice
+    if cap_in_pF_override is not None:
+        cap_in_pF     = cap_in_pF_override
+        cap_in_source = "override"
+        print(f"  [TX/charlib] cap_in = {cap_in_pF:.5f} pF  (reused from caller)")
+    else:
+        print("  [TX/charlib] Measuring unit inverter input cap via ngspice...")
+        cap_in_pF = _measure_inv_cap_ngspice(
+            lib_path             = proc.lib_path,
+            lib_corner           = proc.lib_corner,
+            w_n_um               = tx.w_n_um,
+            w_p_um               = tx.w_p_um,
+            l_um                 = tx.l_um,
+            nf                   = tx.nf,
+            vdd                  = proc.vdd,
+            nmos_name            = tx.nmos_name,
+            pmos_name            = tx.pmos_name,
+            work_dir             = tx_dir,
+            ngspice_exe          = cl.ngspice_executable,
+            temp                 = proc.temp,
+            spec                 = DeviceSpec.from_cfg(cfg),
+            model_include_format = proc.model_include_format,
+        )
+        if cap_in_pF is None:
+            COX_fF_per_um2 = 8.6
+            cap_in_pF = (tx.w_n_um + tx.w_p_um) * tx.l_um * COX_fF_per_um2 * tx.nf / 1000.0
+            cap_in_source = "analytical_fallback"
+            warnings.warn(
+                f"[TX/charlib] ngspice cap measurement failed — using analytical fallback: "
+                f"{cap_in_pF:.5f} pF"
+            )
+        else:
+            cap_in_source = "ngspice"
+            print(f"  [TX/charlib] cap_in = {cap_in_pF:.5f} pF  ({cap_in_pF*1000:.3f} fF)")
+
+    # 2. Chain sizing.  When the channel RC ladder + RX bump/pad will be
+    #    embedded in this netlist (tx_include_channel_rc=True), the driver
+    #    also charges the RX chiplet parasitics beyond the channel itself —
+    #    include that load in sizing, mirroring _gen_netlist_liberate.
+    use_channel_rc = getattr(cl, 'tx_include_channel_rc', False)
+    cap_load_pF = ch_result.total_shunt_C_fF / 1000.0
+    if use_channel_rc and rx_cap_in_pF is not None:
+        rx_cap_scalar = rx_cap_in_pF[0] if isinstance(rx_cap_in_pF, (list, tuple)) else rx_cap_in_pF
+        cap_load_pF += rx_cap_scalar
+        print(f"  [TX/charlib] Chain sizing load: {ch_result.total_shunt_C_fF:.1f} fF (channel) "
+              f"+ {rx_cap_scalar*1000:.1f} fF (RX pad cap) = {cap_load_pF*1000:.1f} fF total")
+    num_stages, inv_sizes = _size_inv_chain(
+        w_n_min     = tx.w_n_um,
+        w_p_min     = tx.w_p_um,
+        cap_in_pF   = cap_in_pF,
+        cap_load_pF = cap_load_pF,
+    )
+    if tx_sizing_result is not None:
+        chosen     = tx_sizing_result.chosen
+        num_stages = chosen.num_stages
+        inv_sizes  = chosen.inverter_sizes
+        print(f"  [TX/charlib] Using TX sizing sweep result: {num_stages} stages, "
+              f"beta={chosen.beta_ratio:.2f}, stage_ratio={chosen.stage_ratio:.2f}")
+
+    # 3. Write txip.sp. When tx_include_channel_rc is set, this is the full
+    #    TX+channel+RX-bump/pad topology (matching _gen_netlist_liberate's
+    #    use_channel_rc=True branch); otherwise the plain no-channel netlist.
+    if use_channel_rc:
+        cc_enabled, cc_ratio_trace, cc_ratio_pad = _coupling_cap_from_cfg(cfg)
+        signal_pairs = _tx_signal_pairs_from_cfg(cfg)
+        sp_text = _gen_txip_sp_with_channel(
+            lane_count          = cfg.link.lane_count,
+            inv_sizes           = inv_sizes,
+            use_eq              = eq_result.use_equalization,
+            R_eq_ohm            = eq_result.R_eq_ohm,
+            C_eq_fF             = eq_result.C_eq_fF,
+            l_um                = tx.l_um,
+            nmos_name           = tx.nmos_name,
+            pmos_name           = tx.pmos_name,
+            nf                  = tx.nf,
+            ch_result           = ch_result,
+            spec                = DeviceSpec.from_cfg(cfg),
+            w_max_um            = tx.w_max_um,
+            nf_auto             = True,
+            include_rx_bump_pad = True,
+            cc_enabled          = cc_enabled,
+            cc_ratio_trace      = cc_ratio_trace,
+            cc_ratio_pad        = cc_ratio_pad,
+            signal_pairs        = signal_pairs,
+        )
+    else:
+        sp_text = _gen_txip_sp(
+            lane_count  = cfg.link.lane_count,
+            inv_sizes   = inv_sizes,
+            use_eq      = eq_result.use_equalization,
+            R_eq_ohm    = eq_result.R_eq_ohm,
+            C_eq_fF     = eq_result.C_eq_fF,
+            l_um        = tx.l_um,
+            nmos_name   = tx.nmos_name,
+            pmos_name   = tx.pmos_name,
+            nf          = tx.nf,
+            spec        = DeviceSpec.from_cfg(cfg),
+            w_max_um    = tx.w_max_um,
+            nf_auto     = True,
+        )
+    _write(tx_dir, "txip.sp", sp_text)
+
+    # 4. Write model.sp (strip Spectre-only 'simulator lang' directive)
+    model_text = _gen_model_sp(proc.lib_path, proc.lib_corner,
+                               getattr(proc, 'lib_corner2', None),
+                               fmt=proc.model_include_format,
+                               finger_mode="m")
+    model_text = re.sub(r'^\s*simulator\s+lang\s*=.*$', '', model_text,
+                        flags=re.MULTILINE)
+    _write(tx_dir, "model.sp", model_text)
+
+
+    # 5. Write charlib.yaml. Channel-embedded mode loads with the RX device
+    #    cap (single point, or the caller's full sweep — e.g. co_opt_pareto's
+    #    tx_load_sweep — preserved as-is), matching _gen_netlist_liberate's
+    #    use_channel_rc branch. The plain no-channel netlist keeps
+    #    sweeping the full config load list to build a general-purpose
+    #    Liberty NLDM table.
+    if use_channel_rc:
+        if rx_cap_in_pF is not None:
+            if isinstance(rx_cap_in_pF, (list, tuple)):
+                output_loads_for_yaml = list(rx_cap_in_pF)
+                print(f"  [TX/charlib] Using RX cap sweep as load: "
+                      f"{len(output_loads_for_yaml)} points "
+                      f"[{output_loads_for_yaml[0]:.5f} .. {output_loads_for_yaml[-1]:.5f}] pF")
+            else:
+                output_loads_for_yaml = [rx_cap_in_pF]
+                print(f"  [TX/charlib] Using measured RX input cap as load: {rx_cap_in_pF:.5f} pF")
+        else:
+            load_scalar = cl.output_loads_pF[0] if cl.output_loads_pF else 0.0
+            print(f"  [TX/charlib] Using config output_loads_pF[0] as load: {load_scalar:.4f} pF")
+            output_loads_for_yaml = [load_scalar]
+    else:
+        output_loads_for_yaml = cl.output_loads_pF
+    yaml_text = _gen_charlib_yaml(
+        lib_name        = "txip_nldm",
+        results_dir     = "LIBRARY",
+        netlist_path    = "txip.sp",
+        model_path      = "model.sp",
+        input_slews_ns  = cl.input_slews_ns,
+        output_loads_pF = output_loads_for_yaml,
+        vdd             = proc.vdd,
+        temp            = proc.temp,
+        lane_count      = cfg.link.lane_count,
+        logic_threshold_low  = cl.logic_threshold_low,
+        logic_threshold_high = cl.logic_threshold_high,
+    )
+    _write(tx_dir, "charlib.yaml", yaml_text)
+
+    # 6. Run CharLib
+    print(f"  [TX/charlib] Running CharLib in {tx_dir} ...")
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env["NGSPICE_LIBRARY_PATH"] = cl.ngspice_library_path
+    proc_cl = subprocess.run(
+        [cl.charlib_executable, "run", "charlib.yaml"],
+        cwd=tx_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+    )
+    print(proc_cl.stdout)
+    if proc_cl.returncode != 0:
+        raise RuntimeError(
+            f"[TX/charlib] CharLib failed with exit code {proc_cl.returncode} in {tx_dir}"
+        )
+    print("  [TX/charlib] CharLib complete.")
+
+    load_pF = output_loads_for_yaml[0] if output_loads_for_yaml else 0.0
+    return TxNetlistResult(
+        tx_dir                = tx_dir,
+        num_stages            = num_stages,
+        inverter_sizes        = inv_sizes,
+        use_equalization      = eq_result.use_equalization,
+        R_eq_ohm              = eq_result.R_eq_ohm,
+        C_eq_fF               = eq_result.C_eq_fF,
+        load_pF               = load_pF,
+        cap_in_pF             = cap_in_pF,
+        cap_in_source         = cap_in_source,
+        backend               = "charlib",
+        channel_rc_integrated = use_channel_rc,
+    )
+
+
+def _gen_netlist_liberate(cfg, ch_result, eq_result, run_dir: str,
                rx_cap_in_pF=None,
                tx_sizing_result=None,
                cap_in_pF_override: Optional[float] = None,

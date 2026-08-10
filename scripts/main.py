@@ -217,6 +217,18 @@ class LiberateConfig:
 
 
 @dataclass
+class CharLibConfig:
+    charlib_executable:   str   # absolute path to the charlib binary
+    ngspice_executable:   str   # absolute path to the ngspice batch binary
+    ngspice_library_path: str   # absolute path to libngspice.so (for charlib shared backend)
+    input_slews_ns:       list
+    output_loads_pF:      list
+    logic_threshold_low:  float
+    logic_threshold_high: float
+    tx_include_channel_rc: bool = False
+
+
+@dataclass
 class OutputConfig:
     base_dir: str
     save_netlists: bool
@@ -333,18 +345,20 @@ class Config:
     termination: TerminationConfig
     termination_hidden: TerminationHiddenConfig
     rx: RxConfig
-    liberate: LiberateConfig
     output: OutputConfig
     sweep: SweepConfig
-    rx_sizing:       Optional[RxSizingConfig]      = None
-    tx_sizing:       Optional[TxSizingConfig]       = None
+    backend: str                               # "liberate" or "charlib"; no default - must be explicit in config
+    rx_sizing:   Optional[RxSizingConfig]   = None
+    tx_sizing:   Optional[TxSizingConfig]   = None
     tx_fixed_sizing: Optional[TxFixedSizingConfig]  = None
     co_opt:      Optional[CoOptConfig]      = None
     layout:      Optional[LayoutConfig]     = None
     area_hidden: Optional[AreaHiddenConfig] = None
     clocking:        Optional[object] = None   # clocking.ClockingConfig
     clocking_hidden: Optional[object] = None   # clocking.ClockingHiddenConfig
-    pdk_path:        Optional[str]    = None    # resolved PDK config the entry pointed to
+    pdk_path:        Optional[str]    = None   # resolved PDK config the entry pointed to
+    liberate:    Optional[LiberateConfig]  = None  # required when backend == "liberate"
+    charlib:     Optional[CharLibConfig]   = None  # required when backend == "charlib"
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +393,14 @@ def _deep_merge(base: dict, override: dict) -> dict:
 # Path-valued keys are resolved relative to the file that DEFINES them (see
 # _load_raw), so that e.g. a PDK config's "../templates/..." stays correct even
 # when the entry point is the general root config.json.
-_PATH_KEYS = (("process", "lib_path"), ("liberate", "template_dir"), ("output", "base_dir"))
+_PATH_KEYS = (
+    ("process",  "lib_path"),
+    ("liberate", "template_dir"),
+    ("output",   "base_dir"),
+    ("charlib",  "charlib_executable"),
+    ("charlib",  "ngspice_executable"),
+    ("charlib",  "ngspice_library_path"),
+)
 
 
 def _load_raw(path: str, pdk_override: str = None, is_entry: bool = True) -> dict:
@@ -717,6 +738,26 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
             lane_width_frac        = ah_raw.get("lane_width_frac"),
         )
 
+    # Backend selection - required; no default
+    backend = raw.get("backend")
+    if backend is None:
+        raise ValueError(
+            f"{config_path} must specify \"backend\": set "
+            "\"backend\": \"liberate\" or \"backend\": \"charlib\" in config.json.")
+
+    # Liberate config - required when backend == "liberate"; may be absent/partial otherwise
+    _liberate_required = {"template_dir", "slew_lower_rise", "slew_upper_rise",
+                          "slew_lower_fall", "slew_upper_fall", "input_slews_ns", "output_loads_pF"}
+    _liberate_raw = raw.get("liberate", {})
+    if _liberate_required.issubset(_liberate_raw.keys()):
+        liberate_cfg = LiberateConfig(**_liberate_raw)
+    else:
+        liberate_cfg = None
+
+    # CharLib config - required when backend == "charlib"; absent otherwise
+    _charlib_raw = raw.get("charlib")
+    charlib_cfg = CharLibConfig(**_charlib_raw) if _charlib_raw is not None else None
+
     # Clocking — optional (defaults live in scripts/clocking.py)
     clocking_cfg        = clocking.load_clocking_config(raw.get("clocking"))
     clocking_hidden_cfg = clocking.load_clocking_hidden(raw.get("clocking_hidden"))
@@ -747,9 +788,9 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
                             ),
         termination_hidden  = term_hidden,
         rx                  = rx_cfg,
-        liberate            = LiberateConfig(**raw["liberate"]),
         output              = OutputConfig(**raw["output"]),
         sweep               = SweepConfig(**raw["sweep"]),
+        backend             = backend,
         rx_sizing           = rx_sizing_cfg,
         tx_sizing           = tx_sizing_cfg,
         tx_fixed_sizing     = tx_fixed_sizing_cfg,
@@ -759,6 +800,8 @@ def load_config(config_path: str, pdk_config: str = None) -> Config:
         clocking            = clocking_cfg,
         clocking_hidden     = clocking_hidden_cfg,
         pdk_path            = pdk_path,
+        liberate            = liberate_cfg,
+        charlib             = charlib_cfg,
     )
 
 
@@ -823,8 +866,21 @@ def validate_config(cfg: Config) -> None:
         if not cfg.sweep.data_rate_Gbps:
             errors.append("[sweep] data_rate_Gbps list is empty")
 
-    if not os.path.isdir(cfg.liberate.template_dir):
-        errors.append(f"[liberate] template_dir not found: {cfg.liberate.template_dir}")
+    if cfg.backend == "liberate":
+        if cfg.liberate is None:
+            errors.append("[liberate] backend selected but 'liberate' section is missing or incomplete in config")
+        elif not os.path.isdir(cfg.liberate.template_dir):
+            errors.append(f"[liberate] template_dir not found: {cfg.liberate.template_dir}")
+    elif cfg.backend == "charlib":
+        if cfg.charlib is None:
+            errors.append("[charlib] backend selected but 'charlib' section is missing or incomplete in config")
+        else:
+            if not os.path.isfile(cfg.charlib.charlib_executable):
+                errors.append(f"[charlib] charlib_executable not found: {cfg.charlib.charlib_executable}")
+            if not os.path.isfile(cfg.charlib.ngspice_library_path):
+                errors.append(f"[charlib] ngspice_library_path not found: {cfg.charlib.ngspice_library_path}")
+    else:
+        errors.append(f"[backend] must be 'liberate' or 'charlib', got {cfg.backend!r}")
 
     if errors:
         raise ValueError("Configuration validation failed:\n"
@@ -1028,7 +1084,8 @@ def run_single(cfg: Config, run_dir: str) -> None:
     # ------------------------------------------------------------------
     if getattr(cfg, "clocking", None) is not None and cfg.clocking.enabled:
         import clocking
-        print("\n[clocking] Characterising clock circuits via Spectre "
+        _clk_sim = "ngspice" if cfg.backend == "charlib" else "Spectre"
+        print(f"\n[clocking] Characterising clock circuits via {_clk_sim} "
               "(serializer, deserializer, DCC, DLL, PI)...")
         char_dir = os.path.join(run_dir, "clocking_char")
         hid_meas, char_lines = clocking.characterize(cfg, char_dir)
@@ -1120,6 +1177,8 @@ def run_single(cfg: Config, run_dir: str) -> None:
             ui_ns_pt = 1.0 / data_rate_Hz_pt * 1e9
             tx_input_slew_ns = cfg.co_opt.rise_fall_pct_ui * ui_ns_pt
             cfg_point.liberate.input_slews_ns = [tx_input_slew_ns]
+            if cfg_point.charlib is not None:
+                cfg_point.charlib.input_slews_ns = [tx_input_slew_ns]
 
             cfg_liberate = copy.deepcopy(cfg_point)
 
